@@ -1,257 +1,240 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { Atom, GripVertical, PlusSquare } from "lucide-react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Atom } from "lucide-react";
+import BottomBar from "@/components/BottomBar";
+import GroupPanel from "@/components/GroupPanel";
 import LeftDrawer from "@/components/LeftDrawer";
 import NodeInspector from "@/components/NodeInspector";
 import QuantumCanvas3D from "@/components/QuantumCanvas3D";
 import Toolbar from "@/components/Toolbar";
+import type { Apply } from "@/components/inspector/ui";
+import * as actions from "@/lib/actions";
+import { createInitialTopology } from "@/lib/quantum-sim";
+import { getScenario } from "@/lib/scenarios";
+import { SINGLE_STEP_MS, advance, advanceMany, tickInterval } from "@/lib/sim-clock";
 import {
-  MAX_MEMORY_CAPACITY,
-  MIN_MEMORY_CAPACITY,
-  collapseQubitState,
-  createId,
-  createInitialTopology,
-  findLinkBetween,
-  formatKet,
-  formatTimeLabel,
-  getConnectedNeighborIds,
-} from "@/lib/quantum-sim";
-import type {
-  ImpactPulse,
-  PhotonFlight,
-  QubitBasisState,
-  QuantumLink,
-  QuantumNode,
-  SimulationEvent,
-  SimulationStats,
-  ToolMode,
-} from "@/types/quantum";
+  CURRENT_SCENARIO_KEY,
+  PROGRESS_KEY,
+  STORAGE_KEY,
+  exportNetwork,
+  importNetwork,
+} from "@/lib/storage";
+import type { Layer, NodeRole, PieceKind, QubitBasisState, SimState, ToolMode } from "@/types/quantum";
 
-const NODE_LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+interface StepClock {
+  /** Momento, em performance.now(), em que o passo atual começou. */
+  startedAt: number;
+  durationMs: number;
+}
 
-function getNextNodeName(existing: QuantumNode[]): string {
-  const taken = new Set(existing.map((n) => n.name));
-  for (let i = 0; i < NODE_LETTERS.length; i++) {
-    const candidate = `Node ${NODE_LETTERS[i]}`;
-    if (!taken.has(candidate)) return candidate;
+const IDLE_CLOCK: StepClock = { startedAt: 0, durationMs: SINGLE_STEP_MS };
+const AUTOSAVE_DELAY_MS = 400;
+/** Intervalo mínimo do relógio; acima disso, cada batida avança mais de um passo. */
+const MIN_TICK_MS = 16;
+/** Limite de passos por batida, para a tela não travar quando a máquina não acompanha. */
+const MAX_STEPS_PER_TICK = 24;
+
+function readProgress(): number[] {
+  try {
+    const parsed: unknown = JSON.parse(window.localStorage.getItem(PROGRESS_KEY) ?? "[]");
+    return Array.isArray(parsed) ? parsed.filter((id): id is number => typeof id === "number") : [];
+  } catch {
+    return [];
   }
-  return `Node ${existing.length + 1}`;
 }
 
 export default function HomePage() {
-  const initial = useMemo(() => createInitialTopology(), []);
-
-  const [nodes, setNodes] = useState<QuantumNode[]>(initial.nodes);
-  const [links, setLinks] = useState<QuantumLink[]>(initial.links);
-  const [events, setEvents] = useState<SimulationEvent[]>(initial.events);
-  const [photons, setPhotons] = useState<PhotonFlight[]>([]);
-  const [impacts, setImpacts] = useState<ImpactPulse[]>([]);
-  const [stats, setStats] = useState<SimulationStats>({
-    sent: 0,
-    captured: 0,
-    rejected: 0,
-  });
+  const [sim, setSim] = useState<SimState>(createInitialTopology);
+  const simRef = useRef(sim);
 
   const [toolMode, setToolMode] = useState<ToolMode>("select");
-  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(
-    initial.nodes[0]?.id ?? null
-  );
-  const [pendingSourceId, setPendingSourceId] = useState<string | null>(null);
+  const [addRole, setAddRole] = useState<NodeRole>("end");
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(sim.nodes[0]?.id ?? null);
+  const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
   const [emitState, setEmitState] = useState<QubitBasisState>("superposition");
   const [resetCameraNonce, setResetCameraNonce] = useState(0);
+  const [activeLayer, setActiveLayer] = useState<Layer | null>(null);
 
-  const pushEvent = useCallback(
-    (kind: SimulationEvent["kind"], message: string) => {
-      setEvents((prev) => [
-        {
-          id: createId("evt"),
-          timeLabel: formatTimeLabel(),
-          kind,
-          message,
-        },
-        ...prev.slice(0, 29),
-      ]);
-    },
-    []
+  const [running, setRunning] = useState(false);
+  const [speed, setSpeed] = useState(1);
+  const [clock, setClock] = useState<StepClock>(IDLE_CLOCK);
+
+  const [scenarioId, setScenarioId] = useState<number | null>(null);
+  const [storedProgress, setStoredProgress] = useState<number[]>([]);
+  const [importError, setImportError] = useState<string | null>(null);
+
+  /** Toda mudança no estado da simulação passa por aqui. */
+  const apply = useCallback<Apply>((update) => {
+    const next = update(simRef.current);
+    if (next === simRef.current) return;
+    simRef.current = next;
+    setSim(next);
+  }, []);
+
+  const scenario = scenarioId === null ? undefined : getScenario(scenarioId);
+  const scenarioDone = scenario ? scenario.check(sim) : false;
+  const completedScenarios = useMemo(
+    () => (scenarioDone && scenarioId !== null && !storedProgress.includes(scenarioId) ? [...storedProgress, scenarioId] : storedProgress),
+    [scenarioDone, scenarioId, storedProgress]
   );
+
+  /** Troca a rede inteira: cenário, arquivo importado ou rede salva no navegador. */
+  const loadState = useCallback((next: SimState, selectName?: string) => {
+    simRef.current = next;
+    setSim(next);
+    setRunning(false);
+    setClock(IDLE_CLOCK);
+    setToolMode("select");
+    setSelectedGroupId(null);
+    const selected = selectName ? next.nodes.find((n) => n.name === selectName) : next.nodes[0];
+    setSelectedNodeId(selected?.id ?? null);
+    setResetCameraNonce((n) => n + 1);
+  }, []);
+
+  const handleLoadScenario = useCallback(
+    (id: number | null) => {
+      const target = id === null ? undefined : getScenario(id);
+      setStoredProgress(completedScenarios);
+      setScenarioId(target ? target.id : null);
+      setImportError(null);
+      loadState(target ? target.build() : createInitialTopology(), target?.select);
+    },
+    [completedScenarios, loadState]
+  );
+
+  // Restore: a scenario from the URL, or the network saved in the browser.
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setStoredProgress(readProgress());
+      const param = new URLSearchParams(window.location.search).get("cenario");
+      const fromUrl = param ? getScenario(Number(param)) : undefined;
+      if (fromUrl) {
+        setScenarioId(fromUrl.id);
+        loadState(fromUrl.build(), fromUrl.select);
+        return;
+      }
+      try {
+        const saved = window.localStorage.getItem(STORAGE_KEY);
+        if (!saved) return;
+        const result = importNetwork(saved);
+        if ("error" in result) return;
+        const savedScenario = getScenario(Number(window.localStorage.getItem(CURRENT_SCENARIO_KEY)));
+        setScenarioId(savedScenario ? savedScenario.id : null);
+        loadState(result.state, savedScenario?.select);
+      } catch {
+        // Sem acesso ao armazenamento do navegador: fica o exemplo inicial.
+      }
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [loadState]);
+
+  // Autosave
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      try {
+        window.localStorage.setItem(STORAGE_KEY, exportNetwork(sim));
+        window.localStorage.setItem(CURRENT_SCENARIO_KEY, scenarioId === null ? "" : String(scenarioId));
+      } catch {
+        // Armazenamento cheio ou bloqueado: segue sem salvar.
+      }
+    }, AUTOSAVE_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  }, [sim, scenarioId]);
+
+  useEffect(() => {
+    if (completedScenarios.length === 0) return;
+    try {
+      const merged = Array.from(new Set([...readProgress(), ...completedScenarios])).sort((a, b) => a - b);
+      window.localStorage.setItem(PROGRESS_KEY, JSON.stringify(merged));
+    } catch {
+      // Sem armazenamento: o progresso vale só para esta sessão.
+    }
+  }, [completedScenarios]);
+
+  // Simulation clock
+  const stepOnce = useCallback(() => {
+    apply(advance);
+    setClock({ startedAt: performance.now(), durationMs: SINGLE_STEP_MS });
+  }, [apply]);
+
+  useEffect(() => {
+    if (!running) return;
+    const ideal = tickInterval(speed);
+    const interval = Math.max(MIN_TICK_MS, ideal);
+    let last = performance.now();
+    let owed = 0;
+    const timer = window.setInterval(() => {
+      // Conta os passos pelo tempo real, para a velocidade valer também em máquinas lentas.
+      const now = performance.now();
+      owed = Math.min(owed + (now - last) / ideal, MAX_STEPS_PER_TICK);
+      last = now;
+      const steps = Math.floor(owed);
+      if (steps === 0) return;
+      owed -= steps;
+      apply((s) => (steps === 1 ? advance(s) : advanceMany(s, steps)));
+      setClock({ startedAt: now, durationMs: Math.max(interval, ideal * steps) });
+    }, interval);
+    return () => window.clearInterval(timer);
+  }, [apply, running, speed]);
 
   const handleSelectMode = useCallback((mode: ToolMode) => {
     setToolMode(mode);
-    setPendingSourceId(null);
   }, []);
 
-  const launchPhoton = useCallback(
-    (fromId: string, toId: string, state: QubitBasisState) => {
-      const link = findLinkBetween(links, fromId, toId);
-      const fromNode = nodes.find((n) => n.id === fromId);
-      const toNode = nodes.find((n) => n.id === toId);
-      if (!link || !fromNode || !toNode) return;
-
-      const flight: PhotonFlight = {
-        id: createId("photon"),
-        fromId,
-        toId,
-        linkId: link.id,
-        initialState: state,
-        progress: 0,
-        speed: 0.95,
-      };
-      setPhotons((prev) => [...prev, flight]);
-      setStats((prev) => ({ ...prev, sent: prev.sent + 1 }));
-      pushEvent(
-        "info",
-        `${fromNode.name} → ${toNode.name} (${formatKet(state)})`
-      );
-    },
-    [links, nodes, pushEvent]
-  );
-
-  const handlePhotonArrive = useCallback(
-    (flight: PhotonFlight) => {
-      setPhotons((prev) => prev.filter((p) => p.id !== flight.id));
-
-      const target = nodes.find((n) => n.id === flight.toId);
-      if (!target) return;
-
-      const fromName =
-        nodes.find((n) => n.id === flight.fromId)?.name ?? "Origem";
-      const collapsed = collapseQubitState(flight.initialState);
-      const hasSpace = target.storedQubits.length < target.memoryCapacity;
-      const outcome: "accepted" | "rejected" = hasSpace
-        ? "accepted"
-        : "rejected";
-
-      if (hasSpace) {
-        const nextQubit = {
-          id: createId("qubit"),
-          initialState: flight.initialState,
-          collapsedBit: collapsed,
-          receivedAt: Date.now(),
-          fromNodeName: fromName,
-        };
-        setNodes((prev) =>
-          prev.map((node) => {
-            if (node.id !== flight.toId) return node;
-            if (node.storedQubits.length >= node.memoryCapacity) return node;
-            return {
-              ...node,
-              storedQubits: [...node.storedQubits, nextQubit],
-            };
-          })
-        );
-        setStats((prev) => ({ ...prev, captured: prev.captured + 1 }));
-        pushEvent(
-          "accepted",
-          `${target.name} armazenou ${formatKet(collapsed)} (${target.storedQubits.length + 1}/${target.memoryCapacity})`
-        );
-      } else {
-        setStats((prev) => ({ ...prev, rejected: prev.rejected + 1 }));
-        pushEvent(
-          "rejected",
-          `${target.name} recusou fóton (${target.storedQubits.length}/${target.memoryCapacity})`
-        );
+  const handlePickPiece = useCallback(
+    (role: NodeRole) => {
+      if (toolMode === "add-node" && addRole === role) {
+        setToolMode("select");
+        return;
       }
-
-      setImpacts((prev) => [
-        ...prev.slice(-8),
-        {
-          id: createId("imp"),
-          nodeId: flight.toId,
-          outcome,
-          startedAt: Date.now(),
-        },
-      ]);
+      setAddRole(role);
+      setToolMode("add-node");
     },
-    [nodes, pushEvent]
+    [addRole, toolMode]
   );
 
-  const placeNodeAt = useCallback(
-    (gridX: number, gridY: number) => {
-      const occupied = nodes.some(
-        (n) => n.gridX === gridX && n.gridY === gridY
-      );
-      if (occupied) return;
-
-      const newNode: QuantumNode = {
-        id: createId("node"),
-        name: getNextNodeName(nodes),
-        gridX,
-        gridY,
-        memoryCapacity: 4,
-        storedQubits: [],
-      };
-      setNodes((prev) => [...prev, newNode]);
-      setSelectedNodeId(newNode.id);
-      setToolMode("select");
-      pushEvent("info", `${newNode.name} em (${gridX}, ${gridY})`);
-    },
-    [nodes, pushEvent]
-  );
+  const placeNodeAt = useCallback((gridX: number, gridY: number, role: NodeRole) => {
+    const result = actions.addNode(simRef.current, gridX, gridY, role);
+    if (!result.nodeId) return;
+    simRef.current = result.state;
+    setSim(result.state);
+    setSelectedNodeId(result.nodeId);
+    setSelectedGroupId(null);
+    setToolMode("select");
+  }, []);
 
   const handleTileClick = useCallback(
     (gridX: number, gridY: number) => {
       if (toolMode === "add-node") {
-        placeNodeAt(gridX, gridY);
+        placeNodeAt(gridX, gridY, addRole);
         return;
       }
-
       if (toolMode === "select") {
         setSelectedNodeId(null);
-      } else {
-        setPendingSourceId(null);
+        setSelectedGroupId(null);
       }
     },
-    [placeNodeAt, toolMode]
+    [addRole, placeNodeAt, toolMode]
+  );
+
+  const handleDropPiece = useCallback(
+    (piece: PieceKind, gridX: number, gridY: number, linkId: string | null) => {
+      if (piece === "bsm" || piece === "source") {
+        if (linkId) apply((s) => actions.dropStation(s, linkId, piece));
+        return;
+      }
+      placeNodeAt(gridX, gridY, piece);
+    },
+    [apply, placeNodeAt]
   );
 
   const handleDeleteNode = useCallback(
     (nodeId: string) => {
-      const target = nodes.find((n) => n.id === nodeId);
-      if (!target) return;
-      setNodes((prev) => prev.filter((n) => n.id !== nodeId));
-      setLinks((prev) =>
-        prev.filter((l) => l.sourceId !== nodeId && l.targetId !== nodeId)
-      );
-      setPhotons((prev) =>
-        prev.filter((p) => p.fromId !== nodeId && p.toId !== nodeId)
-      );
-      if (selectedNodeId === nodeId) setSelectedNodeId(null);
-      if (pendingSourceId === nodeId) setPendingSourceId(null);
-      pushEvent("info", `${target.name} removido`);
+      apply((s) => actions.removeNode(s, nodeId));
+      setSelectedNodeId((current) => (current === nodeId ? null : current));
     },
-    [nodes, pendingSourceId, pushEvent, selectedNodeId]
-  );
-
-  const handleLinkClick = useCallback(
-    (linkId: string) => {
-      if (toolMode !== "delete") return;
-      setLinks((prev) => prev.filter((l) => l.id !== linkId));
-      setPhotons((prev) => prev.filter((p) => p.linkId !== linkId));
-      pushEvent("info", "Enlace removido");
-    },
-    [pushEvent, toolMode]
-  );
-
-  const handleConnectNodes = useCallback(
-    (sourceId: string, targetId: string) => {
-      if (sourceId === targetId) return;
-      const existing = findLinkBetween(links, sourceId, targetId);
-      if (existing) return;
-      const src = nodes.find((n) => n.id === sourceId);
-      const dst = nodes.find((n) => n.id === targetId);
-      const newLink: QuantumLink = {
-        id: createId("link"),
-        sourceId,
-        targetId,
-      };
-      setLinks((prev) => [...prev, newLink]);
-      pushEvent(
-        "info",
-        `${src?.name ?? "Origem"} ↔ ${dst?.name ?? "Destino"}`
-      );
-    },
-    [links, nodes, pushEvent]
+    [apply]
   );
 
   const handleNodeClick = useCallback(
@@ -261,86 +244,70 @@ export default function HomePage() {
         return;
       }
       setSelectedNodeId(nodeId);
+      setSelectedGroupId(null);
     },
     [handleDeleteNode, toolMode]
   );
 
-  const handleRenameNode = useCallback((nodeId: string, name: string) => {
-    setNodes((prev) =>
-      prev.map((n) => (n.id === nodeId ? { ...n, name } : n))
-    );
+  const handleGroupClick = useCallback(
+    (groupId: string) => {
+      if (toolMode === "delete") return;
+      setSelectedGroupId(groupId);
+      setSelectedNodeId(null);
+    },
+    [toolMode]
+  );
+
+  const handleLinkClick = useCallback(
+    (linkId: string) => {
+      if (toolMode !== "delete") return;
+      apply((s) => actions.removeLink(s, linkId));
+    },
+    [apply, toolMode]
+  );
+
+  const handleMoveNode = useCallback(
+    (nodeId: string, gridX: number, gridY: number) => {
+      apply((s) => actions.moveNode(s, nodeId, gridX, gridY));
+    },
+    [apply]
+  );
+
+  const handleBackgroundClick = useCallback(() => {
+    if (toolMode !== "select") return;
+    setSelectedNodeId(null);
+    setSelectedGroupId(null);
+  }, [toolMode]);
+
+  const handleExport = useCallback(() => {
+    const blob = new Blob([exportNetwork(simRef.current)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = "qudraw-rede.json";
+    anchor.click();
+    URL.revokeObjectURL(url);
   }, []);
 
-  const handleChangeCapacity = useCallback(
-    (nodeId: string, rawCapacity: number) => {
-      const clamped = Math.max(
-        MIN_MEMORY_CAPACITY,
-        Math.min(MAX_MEMORY_CAPACITY, Math.round(rawCapacity))
-      );
-      setNodes((prev) =>
-        prev.map((n) => {
-          if (n.id !== nodeId) return n;
-          return {
-            ...n,
-            memoryCapacity: clamped,
-            storedQubits: n.storedQubits.slice(0, clamped),
-          };
+  const handleImport = useCallback(
+    (file: File) => {
+      file
+        .text()
+        .then((text) => {
+          const result = importNetwork(text);
+          if ("error" in result) {
+            setImportError(result.error);
+            return;
+          }
+          setImportError(null);
+          setStoredProgress(completedScenarios);
+          setScenarioId(null);
+          loadState(result.state);
         })
-      );
+        .catch(() => setImportError("Não foi possível ler o arquivo."));
     },
-    []
+    [completedScenarios, loadState]
   );
-
-  const handleClearSlot = useCallback((nodeId: string, qubitId: string) => {
-    setNodes((prev) =>
-      prev.map((n) =>
-        n.id === nodeId
-          ? {
-              ...n,
-              storedQubits: n.storedQubits.filter((q) => q.id !== qubitId),
-            }
-          : n
-      )
-    );
-  }, []);
-
-  const handleClearAllMemory = useCallback(
-    (nodeId: string) => {
-      const target = nodes.find((n) => n.id === nodeId);
-      setNodes((prev) =>
-        prev.map((n) => (n.id === nodeId ? { ...n, storedQubits: [] } : n))
-      );
-      if (target) {
-        pushEvent("info", `${target.name} esvaziado`);
-      }
-    },
-    [nodes, pushEvent]
-  );
-
-  const handleDisconnect = useCallback(
-    (nodeAId: string, nodeBId: string) => {
-      const link = findLinkBetween(links, nodeAId, nodeBId);
-      if (!link) return;
-      setLinks((prev) => prev.filter((l) => l.id !== link.id));
-      setPhotons((prev) => prev.filter((p) => p.linkId !== link.id));
-      pushEvent("info", "Enlace removido");
-    },
-    [links, pushEvent]
-  );
-
-  const handleResetExample = useCallback(() => {
-    const fresh = createInitialTopology();
-    setNodes(fresh.nodes);
-    setLinks(fresh.links);
-    setEvents(fresh.events);
-    setPhotons([]);
-    setImpacts([]);
-    setStats({ sent: 0, captured: 0, rejected: 0 });
-    setSelectedNodeId(fresh.nodes[0]?.id ?? null);
-    setPendingSourceId(null);
-    setToolMode("select");
-    setResetCameraNonce((n) => n + 1);
-  }, []);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -349,65 +316,42 @@ export default function HomePage() {
 
       if (e.key === "1") handleSelectMode("select");
       else if (e.key === "5") handleSelectMode("delete");
-      else if (e.key === "Escape") {
-        setPendingSourceId(null);
-        setToolMode("select");
-      } else if (
-        (e.key === "Delete" || e.key === "Backspace") &&
-        selectedNodeId
-      ) {
-        handleDeleteNode(selectedNodeId);
-      }
+      else if (e.key === "Escape") setToolMode("select");
+      else if ((e.key === "Delete" || e.key === "Backspace") && selectedNodeId) handleDeleteNode(selectedNodeId);
+      else if (e.key === " " && tag !== "BUTTON" && tag !== "A") {
+        e.preventDefault();
+        setRunning((value) => !value);
+      } else if (e.key === "ArrowRight" && !running) stepOnce();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleDeleteNode, handleSelectMode, selectedNodeId]);
+  }, [handleDeleteNode, handleSelectMode, running, selectedNodeId, stepOnce]);
 
-  const selectedNode = useMemo(
-    () => nodes.find((n) => n.id === selectedNodeId) ?? null,
-    [nodes, selectedNodeId]
-  );
-
-  const selectedNeighbors = useMemo(() => {
-    if (!selectedNode) return [];
-    const ids = new Set(getConnectedNeighborIds(links, selectedNode.id));
-    return nodes.filter((n) => ids.has(n.id));
-  }, [links, nodes, selectedNode]);
-
-  const availableTargets = useMemo(() => {
-    if (!selectedNode) return [];
-    const connectedIds = new Set(
-      getConnectedNeighborIds(links, selectedNode.id)
-    );
-    return nodes.filter(
-      (n) => n.id !== selectedNode.id && !connectedIds.has(n.id)
-    );
-  }, [links, nodes, selectedNode]);
-
-  const isAddingNode = toolMode === "add-node";
+  const selectedNode = sim.nodes.find((n) => n.id === selectedNodeId) ?? null;
+  // A node inside a collapsed network shows the network's panel instead.
+  const shownGroup =
+    sim.groups.find((g) => g.collapsed && (g.id === selectedGroupId || g.id === selectedNode?.groupId)) ?? null;
 
   return (
     <main className="relative flex h-screen w-screen overflow-hidden bg-white text-slate-900">
       {/* 3D Isometric Workspace */}
       <div className="relative flex-1 overflow-hidden">
         <QuantumCanvas3D
-          nodes={nodes}
-          links={links}
-          photons={photons}
-          impacts={impacts}
+          sim={sim}
           toolMode={toolMode}
-          selectedNodeId={selectedNodeId}
-          pendingSourceId={pendingSourceId}
+          selectedNodeId={shownGroup ? null : selectedNodeId}
+          selectedGroupId={shownGroup?.id ?? null}
+          activeLayer={activeLayer}
           resetCameraNonce={resetCameraNonce}
+          stepStartedAt={clock.startedAt}
+          stepDurationMs={clock.durationMs}
           onTileClick={handleTileClick}
-          onDropNewNode={placeNodeAt}
+          onDropPiece={handleDropPiece}
           onNodeClick={handleNodeClick}
+          onGroupClick={handleGroupClick}
           onLinkClick={handleLinkClick}
-          onBackgroundClick={() => {
-            setPendingSourceId(null);
-            if (toolMode === "select") setSelectedNodeId(null);
-          }}
-          onPhotonArrive={handlePhotonArrive}
+          onBackgroundClick={handleBackgroundClick}
+          onMoveNode={handleMoveNode}
         />
 
         {/* Top-Left Brand Only (Icon + QuDraw) */}
@@ -426,65 +370,73 @@ export default function HomePage() {
             toolMode={toolMode}
             onSelectMode={handleSelectMode}
             onResetCamera={() => setResetCameraNonce((n) => n + 1)}
-            onResetExample={handleResetExample}
+            onResetExample={() => handleLoadScenario(scenarioId)}
           />
         </div>
 
         {/* Left Collapsible Drawer (Hidden by Default) */}
         <div className="pointer-events-none absolute top-18 left-4 z-20">
           <LeftDrawer
-            nodeCount={nodes.length}
-            linkCount={links.length}
-            stats={stats}
-            events={events}
+            sim={sim}
+            activeLayer={activeLayer}
+            scenarioId={scenarioId}
+            completedScenarios={completedScenarios}
+            importError={importError}
+            onLayerChange={setActiveLayer}
+            onLoadScenario={handleLoadScenario}
+            onCancelRequest={(requestId) => apply((s) => actions.cancel(s, requestId))}
+            onSettingsChange={(settings) => apply((s) => actions.setSettings(s, settings))}
+            onExport={handleExport}
+            onImport={handleImport}
           />
         </div>
 
-        {/* Bottom-Center Draggable Node Chip */}
-        <div className="pointer-events-none absolute bottom-4 left-1/2 z-20 -translate-x-1/2">
-          <button
-            type="button"
-            draggable
-            onDragStart={(e) => {
-              e.dataTransfer.setData("text/plain", "node");
-              e.dataTransfer.effectAllowed = "copy";
-            }}
-            onClick={() =>
-              handleSelectMode(isAddingNode ? "select" : "add-node")
-            }
-            aria-pressed={isAddingNode}
-            title="Arraste para o grid ou clique para posicionar"
-            className={`pointer-events-auto flex cursor-grab items-center gap-2 rounded-2xl border px-3.5 py-2 text-xs font-semibold shadow-lg shadow-slate-900/5 transition-colors active:cursor-grabbing ${
-              isAddingNode
-                ? "border-[#005CE6] bg-[#005CE6] text-white"
-                : "border-slate-300 bg-white/95 text-slate-800 hover:border-[#005CE6] hover:text-[#005CE6]"
-            }`}
-          >
-            <GripVertical className="h-3.5 w-3.5 opacity-60" />
-            <PlusSquare className="h-4 w-4" />
-            <span>Node</span>
-          </button>
+        {/* Bottom-Center Draggable Pieces & Simulation Clock */}
+        <div className="pointer-events-none absolute bottom-4 left-1/2 z-20 w-max max-w-[calc(100%-2rem)] -translate-x-1/2">
+          <BottomBar
+            isAddingNode={toolMode === "add-node"}
+            addRole={addRole}
+            step={sim.step}
+            running={running}
+            speed={speed}
+            onPickPiece={handlePickPiece}
+            onStep={stepOnce}
+            onToggleRun={() => setRunning((value) => !value)}
+            onSpeedChange={setSpeed}
+          />
         </div>
       </div>
 
       {/* Right Side Inspector Panel */}
-      {selectedNode && (
-        <NodeInspector
-          node={selectedNode}
-          neighbors={selectedNeighbors}
-          availableTargets={availableTargets}
-          emitState={emitState}
-          onEmitStateChange={setEmitState}
-          onClose={() => setSelectedNodeId(null)}
-          onRenameNode={handleRenameNode}
-          onChangeCapacity={handleChangeCapacity}
-          onClearSlot={handleClearSlot}
-          onClearAllMemory={handleClearAllMemory}
-          onConnectNodes={handleConnectNodes}
-          onSendPhoton={launchPhoton}
-          onDisconnect={handleDisconnect}
-          onDeleteNode={handleDeleteNode}
+      {shownGroup ? (
+        <GroupPanel
+          key={shownGroup.id}
+          sim={sim}
+          group={shownGroup}
+          apply={apply}
+          onClose={() => {
+            setSelectedGroupId(null);
+            setSelectedNodeId(null);
+          }}
+          onSelectNode={(nodeId) => {
+            setSelectedNodeId(nodeId);
+            setSelectedGroupId(null);
+          }}
         />
+      ) : (
+        selectedNode && (
+          <NodeInspector
+            key={selectedNode.id}
+            sim={sim}
+            node={selectedNode}
+            activeLayer={activeLayer}
+            emitState={emitState}
+            apply={apply}
+            onEmitStateChange={setEmitState}
+            onClose={() => setSelectedNodeId(null)}
+            onDeleteNode={handleDeleteNode}
+          />
+        )
       )}
     </main>
   );

@@ -1,48 +1,70 @@
 "use client";
 
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useMemo, useRef } from "react";
 import * as THREE from "three";
-import {
-  CELL_SIZE,
-  findLinkBetween,
-  gridToWorld,
-  worldToGrid,
-} from "@/lib/quantum-sim";
+import { Line2 } from "three/addons/lines/Line2.js";
+import { LineGeometry } from "three/addons/lines/LineGeometry.js";
+import { LineMaterial } from "three/addons/lines/LineMaterial.js";
+import { CELL_SIZE, gridToWorld, worldToGrid } from "@/lib/quantum-sim";
+import { isSlotFree, linkLength, usedSlots } from "@/lib/sim-state";
 import type {
-  ImpactPulse,
-  PhotonFlight,
-  QuantumLink,
-  QuantumNode,
+  BellPair,
+  Flight,
+  Layer,
+  MemorySlot,
+  NodeRole,
+  PieceKind,
+  SimState,
   ToolMode,
 } from "@/types/quantum";
 
+export const PIECE_MIME = "application/x-qudraw-piece";
+
 interface QuantumCanvas3DProps {
-  nodes: QuantumNode[];
-  links: QuantumLink[];
-  photons: PhotonFlight[];
-  impacts: ImpactPulse[];
+  sim: SimState;
   toolMode: ToolMode;
   selectedNodeId: string | null;
-  pendingSourceId: string | null;
+  selectedGroupId: string | null;
+  activeLayer: Layer | null;
   resetCameraNonce: number;
+  /** Momento, em performance.now(), em que o passo atual começou. */
+  stepStartedAt: number;
+  stepDurationMs: number;
   onTileClick: (gridX: number, gridY: number) => void;
-  onDropNewNode: (gridX: number, gridY: number) => void;
+  onDropPiece: (piece: PieceKind, gridX: number, gridY: number, linkId: string | null) => void;
   onNodeClick: (nodeId: string) => void;
+  onGroupClick: (groupId: string) => void;
   onLinkClick: (linkId: string) => void;
   onBackgroundClick: () => void;
-  onPhotonArrive: (photon: PhotonFlight) => void;
+  onMoveNode: (nodeId: string, gridX: number, gridY: number) => void;
 }
 
 interface LabelEntry {
-  nodeId: string;
   el: HTMLDivElement;
+  x: number;
+  y: number;
+  z: number;
+}
+
+interface Spot {
+  x: number;
+  z: number;
+  /** Rede recolhida que representa este nó, se houver. */
+  groupId: string | null;
 }
 
 const WATER_TANK_BLUE = "#005CE6";
+const MUTED = "#cbd5e1";
+const INK = "#0f172a";
+const LINE_Y = 0.24;
+const PAIR_Y = 0.66;
 const DEFAULT_CAM_OFFSET = new THREE.Vector3(20, 20, 20);
 const DEFAULT_TARGET = new THREE.Vector3(0, 0, 0);
 const GRID_SPAN = 240;
 const GRID_DIVISIONS = GRID_SPAN / CELL_SIZE; // 120 (even -> lines align on multiples of CELL_SIZE)
+
+const PIECES: PieceKind[] = ["end", "repeater", "router", "trusted", "bsm", "source"];
+const ROLE_TAG: Record<NodeRole, string> = { end: "", repeater: "REP", router: "ROT", trusted: "CONF" };
 
 function disposeObject3D(obj: THREE.Object3D) {
   obj.traverse((child) => {
@@ -55,6 +77,14 @@ function disposeObject3D(obj: THREE.Object3D) {
       }
     }
   });
+}
+
+function clearGroup(group: THREE.Group, dispose = true) {
+  while (group.children.length > 0) {
+    const child = group.children[0];
+    group.remove(child);
+    if (dispose) disposeObject3D(child);
+  }
 }
 
 function addCrispEdges(
@@ -76,53 +106,116 @@ function addCrispEdges(
   parent.add(edges);
 }
 
-export default function QuantumCanvas3D({
-  nodes,
-  links,
-  photons,
-  impacts,
-  toolMode,
-  selectedNodeId,
-  pendingSourceId,
-  resetCameraNonce,
-  onTileClick,
-  onDropNewNode,
-  onNodeClick,
-  onLinkClick,
-  onBackgroundClick,
-  onPhotonArrive,
-}: QuantumCanvas3DProps) {
+/** Camada que controla um slot, conforme o estado dele. */
+function slotLayer(slot: MemorySlot): Layer {
+  if (slot.state === "entangled" || slot.state === "purifying") return "PC";
+  if (slot.state === "swapping") return "ESC";
+  if (slot.state === "delivered") return "APP";
+  return "AEC";
+}
+
+function pairLayer(pair: BellPair): Layer {
+  if (pair.phase === "pending") return "AEC";
+  if (pair.phase === "idle" || pair.phase === "purifying") return "PC";
+  if (pair.phase === "delivered") return "APP";
+  return "ESC";
+}
+
+/** Posição de cada nó na tela. Nós de uma rede recolhida ficam no centro dela. */
+function computeSpots(sim: SimState): Map<string, Spot> {
+  const spots = new Map<string, Spot>();
+  const centers = new Map<string, { x: number; z: number; n: number }>();
+  for (const node of sim.nodes) {
+    const group = sim.groups.find((g) => g.id === node.groupId);
+    if (!group?.collapsed) continue;
+    const [x, z] = gridToWorld(node.gridX, node.gridY);
+    const c = centers.get(group.id) ?? { x: 0, z: 0, n: 0 };
+    centers.set(group.id, { x: c.x + x, z: c.z + z, n: c.n + 1 });
+  }
+  for (const node of sim.nodes) {
+    const center = node.groupId ? centers.get(node.groupId) : undefined;
+    if (center) {
+      spots.set(node.id, { x: center.x / center.n, z: center.z / center.n, groupId: node.groupId });
+    } else {
+      const [x, z] = gridToWorld(node.gridX, node.gridY);
+      spots.set(node.id, { x, z, groupId: null });
+    }
+  }
+  return spots;
+}
+
+/** Ponto a uma fração do comprimento de uma rota de nós. */
+function pointOnRoute(spots: Map<string, Spot>, route: string[], fraction: number): [number, number] | null {
+  const points = route.map((id) => spots.get(id)).filter((p): p is Spot => Boolean(p));
+  if (points.length < 2) return null;
+  const lengths: number[] = [];
+  let total = 0;
+  for (let i = 0; i + 1 < points.length; i++) {
+    const length = Math.hypot(points[i + 1].x - points[i].x, points[i + 1].z - points[i].z);
+    lengths.push(length);
+    total += length;
+  }
+  if (total < 0.01) return null;
+  let remaining = Math.max(0, Math.min(1, fraction)) * total;
+  for (let i = 0; i < lengths.length; i++) {
+    if (remaining <= lengths[i] || i === lengths.length - 1) {
+      const t = lengths[i] < 0.0001 ? 0 : remaining / lengths[i];
+      return [
+        THREE.MathUtils.lerp(points[i].x, points[i + 1].x, t),
+        THREE.MathUtils.lerp(points[i].z, points[i + 1].z, t),
+      ];
+    }
+    remaining -= lengths[i];
+  }
+  return null;
+}
+
+function buildCore(role: NodeRole, color: string): THREE.Object3D {
+  const material = new THREE.MeshStandardMaterial({ color, roughness: 0.25, metalness: 0.1 });
+  const core = new THREE.Group();
+  const add = (geometry: THREE.BufferGeometry, y = 0, flip = false) => {
+    const mesh = new THREE.Mesh(geometry, material);
+    mesh.position.y = y;
+    if (flip) mesh.rotation.x = Math.PI;
+    mesh.castShadow = true;
+    core.add(mesh);
+  };
+  if (role === "repeater") {
+    // Dois cones unidos pela ponta: o que entra de um lado sai do outro.
+    add(new THREE.ConeGeometry(0.19, 0.22, 4), 0.11, true);
+    add(new THREE.ConeGeometry(0.19, 0.22, 4), -0.11);
+  } else if (role === "router") {
+    add(new THREE.BoxGeometry(0.3, 0.3, 0.3));
+  } else if (role === "trusted") {
+    add(new THREE.CylinderGeometry(0.16, 0.16, 0.26, 16));
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(0.22, 0.025, 8, 24), material);
+    ring.rotation.x = Math.PI / 2;
+    core.add(ring);
+  } else {
+    add(new THREE.OctahedronGeometry(0.2, 0));
+  }
+  return core;
+}
+
+export default function QuantumCanvas3D(props: QuantumCanvas3DProps) {
+  const {
+    sim,
+    toolMode,
+    selectedNodeId,
+    selectedGroupId,
+    activeLayer,
+    resetCameraNonce,
+  } = props;
+
   const containerRef = useRef<HTMLDivElement | null>(null);
   const labelsLayerRef = useRef<HTMLDivElement | null>(null);
 
-  const propsRef = useRef({
-    nodes,
-    links,
-    toolMode,
-    selectedNodeId,
-    pendingSourceId,
-    onTileClick,
-    onDropNewNode,
-    onNodeClick,
-    onLinkClick,
-    onBackgroundClick,
-    onPhotonArrive,
+  const latestRef = useRef(props);
+  const spotsRef = useRef<Map<string, Spot>>(new Map());
+  useEffect(() => {
+    latestRef.current = props;
   });
-  propsRef.current = {
-    nodes,
-    links,
-    toolMode,
-    selectedNodeId,
-    pendingSourceId,
-    onTileClick,
-    onDropNewNode,
-    onNodeClick,
-    onLinkClick,
-    onBackgroundClick,
-    onPhotonArrive,
-  };
 
-  const sceneRef = useRef<THREE.Scene | null>(null);
   const cameraRef = useRef<THREE.OrthographicCamera | null>(null);
   const camTargetRef = useRef<THREE.Vector3>(DEFAULT_TARGET.clone());
   const camZoomRef = useRef<number>(1.05);
@@ -131,20 +224,16 @@ export default function QuantumCanvas3D({
   const shadowPlaneRef = useRef<THREE.Mesh | null>(null);
   const nodesGroupRef = useRef<THREE.Group | null>(null);
   const linksGroupRef = useRef<THREE.Group | null>(null);
-  const photonsGroupRef = useRef<THREE.Group | null>(null);
-  const impactsGroupRef = useRef<THREE.Group | null>(null);
-  const hoverGroupRef = useRef<THREE.Group | null>(null);
+  const pairsGroupRef = useRef<THREE.Group | null>(null);
+  const resolutionRef = useRef(new THREE.Vector2(1, 1));
 
   const nodeCoresRef = useRef<THREE.Object3D[]>([]);
-  const labelsMapRef = useRef<Map<string, LabelEntry>>(new Map());
-
-  const flightProgressRef = useRef<Map<string, number>>(new Map());
-  const arrivedSentRef = useRef<Set<string>>(new Set());
-  const photonsListRef = useRef<PhotonFlight[]>([]);
-  photonsListRef.current = photons;
-
-  const impactsListRef = useRef<ImpactPulse[]>([]);
-  impactsListRef.current = impacts;
+  const nodeLabelsRef = useRef<Map<string, LabelEntry>>(new Map());
+  const linkLabelsRef = useRef<Map<string, LabelEntry>>(new Map());
+  const nodeLabelLayerRef = useRef<HTMLDivElement | null>(null);
+  const linkLabelLayerRef = useRef<HTMLDivElement | null>(null);
+  /** Reposiciona os rótulos na hora, sem esperar o próximo quadro. */
+  const placeAllLabelsRef = useRef<() => void>(() => {});
 
   const hoveredTileRef = useRef<{ x: number; y: number } | null>(null);
   const hoveredNodeIdRef = useRef<string | null>(null);
@@ -157,10 +246,10 @@ export default function QuantumCanvas3D({
     const height = container.clientHeight || window.innerHeight;
     const aspect = width / height;
     const frustumHalf = 11.5;
+    resolutionRef.current.set(width, height);
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color("#ffffff");
-    sceneRef.current = scene;
 
     const camera = new THREE.OrthographicCamera(
       -frustumHalf * aspect,
@@ -234,22 +323,31 @@ export default function QuantumCanvas3D({
 
     // Scene layer groups
     const linksGroup = new THREE.Group();
+    const pairsGroup = new THREE.Group();
     const nodesGroup = new THREE.Group();
     const hoverGroup = new THREE.Group();
-    const photonsGroup = new THREE.Group();
+    const flightsGroup = new THREE.Group();
     const impactsGroup = new THREE.Group();
 
     linksGroupRef.current = linksGroup;
+    pairsGroupRef.current = pairsGroup;
     nodesGroupRef.current = nodesGroup;
-    hoverGroupRef.current = hoverGroup;
-    photonsGroupRef.current = photonsGroup;
-    impactsGroupRef.current = impactsGroup;
 
     scene.add(linksGroup);
+    scene.add(pairsGroup);
     scene.add(nodesGroup);
     scene.add(hoverGroup);
-    scene.add(photonsGroup);
+    scene.add(flightsGroup);
     scene.add(impactsGroup);
+
+    // Formas e materiais reaproveitados a cada quadro.
+    const orbGeo = new THREE.SphereGeometry(0.11, 16, 16);
+    const haloGeo = new THREE.SphereGeometry(0.17, 16, 16);
+    const bitGeo = new THREE.BoxGeometry(0.17, 0.17, 0.17);
+    const blueMat = new THREE.MeshBasicMaterial({ color: WATER_TANK_BLUE });
+    const haloMat = new THREE.MeshBasicMaterial({ color: WATER_TANK_BLUE, transparent: true, opacity: 0.22 });
+    const inkMat = new THREE.MeshBasicMaterial({ color: INK });
+    const mutedMat = new THREE.MeshBasicMaterial({ color: MUTED });
 
     // Raycaster against invisible mathematical ground plane y = 0
     const groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
@@ -261,35 +359,55 @@ export default function QuantumCanvas3D({
     let panStartX = 0;
     let panStartY = 0;
     let pointerDownPos = { x: 0, y: 0 };
+    let dragNodeId: string | null = null;
+    let isDraggingNode = false;
 
-    const updatePointerNdc = (e: PointerEvent) => {
+    const setNdc = (clientX: number, clientY: number) => {
       const rect = renderer.domElement.getBoundingClientRect();
-      pointerNdc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-      pointerNdc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+      pointerNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+      pointerNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+      raycaster.setFromCamera(pointerNdc, camera);
+    };
+
+    const pickTarget = (): { nodeId?: string; groupId?: string } | null => {
+      const hits = raycaster.intersectObjects(nodesGroup.children, true);
+      if (hits.length === 0) return null;
+      let cur: THREE.Object3D | null = hits[0].object;
+      while (cur && !cur.userData?.nodeId && !cur.userData?.groupId) cur = cur.parent;
+      return cur ? { nodeId: cur.userData.nodeId, groupId: cur.userData.groupId } : null;
+    };
+
+    /** Enlace mais próximo de um ponto do chão, para soltar uma estação sobre ele. */
+    const nearestLink = (x: number, z: number): string | null => {
+      const { sim: curSim } = latestRef.current;
+      let best: { id: string; dist: number } | null = null;
+      for (const link of curSim.links) {
+        const a = spotsRef.current.get(link.sourceId);
+        const b = spotsRef.current.get(link.targetId);
+        if (!a || !b) continue;
+        const dx = b.x - a.x;
+        const dz = b.z - a.z;
+        const lengthSq = dx * dx + dz * dz;
+        if (lengthSq < 0.01) continue;
+        const t = Math.max(0, Math.min(1, ((x - a.x) * dx + (z - a.z) * dz) / lengthSq));
+        const dist = Math.hypot(x - (a.x + t * dx), z - (a.z + t * dz));
+        if (dist < 0.9 && (!best || dist < best.dist)) best = { id: link.id, dist };
+      }
+      return best?.id ?? null;
     };
 
     const rebuildHoverPreview = () => {
-      while (hoverGroup.children.length > 0) {
-        const child = hoverGroup.children[0];
-        hoverGroup.remove(child);
-        disposeObject3D(child);
-      }
-
-      const {
-        nodes: curNodes,
-        links: curLinks,
-        toolMode: mode,
-        pendingSourceId: srcId,
-      } = propsRef.current;
-
+      clearGroup(hoverGroup);
+      const { sim: curSim, toolMode: mode } = latestRef.current;
       const hTile = hoveredTileRef.current;
-      const hNodeId = hoveredNodeIdRef.current;
+      if (!hTile) return;
+      const [wx, wz] = gridToWorld(hTile.x, hTile.y);
+      const placing = mode === "add-node" || isDraggingNode;
 
-      if (mode === "add-node" && hTile) {
-        const occupied = curNodes.some(
-          (n) => n.gridX === hTile.x && n.gridY === hTile.y
+      if (placing) {
+        const occupied = curSim.nodes.some(
+          (n) => n.gridX === hTile.x && n.gridY === hTile.y && n.id !== dragNodeId
         );
-        const [wx, wz] = gridToWorld(hTile.x, hTile.y);
         const squareGeo = new THREE.EdgesGeometry(
           new THREE.BoxGeometry(CELL_SIZE * 0.94, 0.02, CELL_SIZE * 0.94)
         );
@@ -312,57 +430,20 @@ export default function QuantumCanvas3D({
           hoverGroup.add(ghost);
           addCrispEdges(hoverGroup, ghost, WATER_TANK_BLUE, 0.85);
         }
-      } else if (hTile) {
-        const [wx, wz] = gridToWorld(hTile.x, hTile.y);
-        const tileRingGeo = new THREE.EdgesGeometry(
-          new THREE.BoxGeometry(CELL_SIZE * 0.96, 0.01, CELL_SIZE * 0.96)
-        );
-        const tileRingMat = new THREE.LineBasicMaterial({
-          color: WATER_TANK_BLUE,
-          transparent: true,
-          opacity: 0.45,
-        });
-        const tileRing = new THREE.LineSegments(tileRingGeo, tileRingMat);
-        tileRing.position.set(wx, 0.015, wz);
-        hoverGroup.add(tileRing);
+        return;
       }
 
-      if (
-        (mode === "connect" || mode === "send-photon") &&
-        srcId &&
-        hNodeId &&
-        srcId !== hNodeId
-      ) {
-        const srcNode = curNodes.find((n) => n.id === srcId);
-        const dstNode = curNodes.find((n) => n.id === hNodeId);
-        if (srcNode && dstNode) {
-          const [x1, z1] = gridToWorld(srcNode.gridX, srcNode.gridY);
-          const [x2, z2] = gridToWorld(dstNode.gridX, dstNode.gridY);
-          const alreadyLinked = Boolean(findLinkBetween(curLinks, srcId, hNodeId));
-          const previewColor =
-            mode === "connect"
-              ? alreadyLinked
-                ? "#b45309"
-                : WATER_TANK_BLUE
-              : alreadyLinked
-                ? "#047857"
-                : "#b91c1c";
-
-          const pts = [
-            new THREE.Vector3(x1, 0.3, z1),
-            new THREE.Vector3(x2, 0.3, z2),
-          ];
-          const lineGeo = new THREE.BufferGeometry().setFromPoints(pts);
-          const lineMat = new THREE.LineDashedMaterial({
-            color: previewColor,
-            dashSize: 0.35,
-            gapSize: 0.2,
-          });
-          const previewLine = new THREE.Line(lineGeo, lineMat);
-          previewLine.computeLineDistances();
-          hoverGroup.add(previewLine);
-        }
-      }
+      const tileRingGeo = new THREE.EdgesGeometry(
+        new THREE.BoxGeometry(CELL_SIZE * 0.96, 0.01, CELL_SIZE * 0.96)
+      );
+      const tileRingMat = new THREE.LineBasicMaterial({
+        color: WATER_TANK_BLUE,
+        transparent: true,
+        opacity: 0.45,
+      });
+      const tileRing = new THREE.LineSegments(tileRingGeo, tileRingMat);
+      tileRing.position.set(wx, 0.015, wz);
+      hoverGroup.add(tileRing);
     };
 
     const handlePointerMove = (e: PointerEvent) => {
@@ -401,17 +482,14 @@ export default function QuantumCanvas3D({
         return;
       }
 
-      updatePointerNdc(e);
-      raycaster.setFromCamera(pointerNdc, camera);
-
-      const nodeHits = raycaster.intersectObjects(nodesGroup.children, true);
-      if (nodeHits.length > 0) {
-        let cur: THREE.Object3D | null = nodeHits[0].object;
-        while (cur && !cur.userData?.nodeId) cur = cur.parent;
-        hoveredNodeIdRef.current = cur?.userData?.nodeId ?? null;
-      } else {
-        hoveredNodeIdRef.current = null;
+      if (dragNodeId && !isDraggingNode) {
+        const moved = Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y);
+        if (moved > 6) isDraggingNode = true;
       }
+
+      setNdc(e.clientX, e.clientY);
+      const target = isDraggingNode ? null : pickTarget();
+      hoveredNodeIdRef.current = target?.nodeId ?? target?.groupId ?? null;
 
       if (raycaster.ray.intersectPlane(groundPlane, groundHitPoint)) {
         const [gx, gy] = worldToGrid(groundHitPoint.x, groundHitPoint.z);
@@ -420,9 +498,10 @@ export default function QuantumCanvas3D({
         hoveredTileRef.current = null;
       }
 
-      renderer.domElement.style.cursor =
-        hoveredNodeIdRef.current ||
-        (propsRef.current.toolMode === "add-node" && hoveredTileRef.current)
+      renderer.domElement.style.cursor = isDraggingNode
+        ? "grabbing"
+        : hoveredNodeIdRef.current ||
+            (latestRef.current.toolMode === "add-node" && hoveredTileRef.current)
           ? "pointer"
           : "grab";
 
@@ -436,6 +515,11 @@ export default function QuantumCanvas3D({
         panStartX = e.clientX;
         panStartY = e.clientY;
         renderer.domElement.style.cursor = "grabbing";
+        return;
+      }
+      if (e.button === 0 && latestRef.current.toolMode === "select") {
+        setNdc(e.clientX, e.clientY);
+        dragNodeId = pickTarget()?.nodeId ?? null;
       }
     };
 
@@ -446,32 +530,47 @@ export default function QuantumCanvas3D({
         return;
       }
 
+      const draggedId = dragNodeId;
+      const wasDragging = isDraggingNode;
+      dragNodeId = null;
+      isDraggingNode = false;
+
+      if (wasDragging && draggedId) {
+        setNdc(e.clientX, e.clientY);
+        if (raycaster.ray.intersectPlane(groundPlane, groundHitPoint)) {
+          const [gx, gy] = worldToGrid(groundHitPoint.x, groundHitPoint.z);
+          latestRef.current.onMoveNode(draggedId, gx, gy);
+        }
+        rebuildHoverPreview();
+        return;
+      }
+
       const dist = Math.hypot(
         e.clientX - pointerDownPos.x,
         e.clientY - pointerDownPos.y
       );
-      if (dist > 6 || e.button !== 0) return;
+      if (dist > 6 || e.button !== 0 || e.target !== renderer.domElement) return;
 
-      updatePointerNdc(e);
-      raycaster.setFromCamera(pointerNdc, camera);
+      setNdc(e.clientX, e.clientY);
 
       const {
         toolMode: mode,
-        nodes: curNodes,
+        sim: curSim,
         onNodeClick: clickNode,
+        onGroupClick: clickGroup,
         onTileClick: clickTile,
         onLinkClick: clickLink,
         onBackgroundClick: clickBg,
-      } = propsRef.current;
+      } = latestRef.current;
 
-      const nodeHits = raycaster.intersectObjects(nodesGroup.children, true);
-      if (nodeHits.length > 0) {
-        let cur: THREE.Object3D | null = nodeHits[0].object;
-        while (cur && !cur.userData?.nodeId) cur = cur.parent;
-        if (cur?.userData?.nodeId) {
-          clickNode(cur.userData.nodeId);
-          return;
-        }
+      const target = pickTarget();
+      if (target?.nodeId) {
+        clickNode(target.nodeId);
+        return;
+      }
+      if (target?.groupId) {
+        clickGroup(target.groupId);
+        return;
       }
 
       if (mode === "delete") {
@@ -488,8 +587,11 @@ export default function QuantumCanvas3D({
 
       if (raycaster.ray.intersectPlane(groundPlane, groundHitPoint)) {
         const [gridX, gridY] = worldToGrid(groundHitPoint.x, groundHitPoint.z);
-        const occupant = curNodes.find(
-          (n) => n.gridX === gridX && n.gridY === gridY
+        const occupant = curSim.nodes.find(
+          (n) =>
+            n.gridX === gridX &&
+            n.gridY === gridY &&
+            !spotsRef.current.get(n.id)?.groupId
         );
         if (occupant) {
           clickNode(occupant.id);
@@ -517,12 +619,11 @@ export default function QuantumCanvas3D({
     const handleContextMenu = (e: MouseEvent) => e.preventDefault();
 
     const handleDragOver = (e: DragEvent) => {
+      // Só as peças do QuDraw podem ser soltas no grid.
+      if (!e.dataTransfer?.types.includes(PIECE_MIME)) return;
       e.preventDefault();
-      if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
-      const rect = renderer.domElement.getBoundingClientRect();
-      pointerNdc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-      pointerNdc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
-      raycaster.setFromCamera(pointerNdc, camera);
+      e.dataTransfer.dropEffect = "copy";
+      setNdc(e.clientX, e.clientY);
       if (raycaster.ray.intersectPlane(groundPlane, groundHitPoint)) {
         const [gx, gy] = worldToGrid(groundHitPoint.x, groundHitPoint.z);
         hoveredTileRef.current = { x: gx, y: gy };
@@ -532,14 +633,15 @@ export default function QuantumCanvas3D({
     };
 
     const handleDrop = (e: DragEvent) => {
+      const piece = e.dataTransfer?.getData(PIECE_MIME) as PieceKind | undefined;
+      if (!piece || !PIECES.includes(piece)) return;
       e.preventDefault();
-      const rect = renderer.domElement.getBoundingClientRect();
-      pointerNdc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-      pointerNdc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
-      raycaster.setFromCamera(pointerNdc, camera);
+      setNdc(e.clientX, e.clientY);
       if (raycaster.ray.intersectPlane(groundPlane, groundHitPoint)) {
         const [gx, gy] = worldToGrid(groundHitPoint.x, groundHitPoint.z);
-        propsRef.current.onDropNewNode(gx, gy);
+        const isStation = piece === "bsm" || piece === "source";
+        const linkId = isStation ? nearestLink(groundHitPoint.x, groundHitPoint.z) : null;
+        latestRef.current.onDropPiece(piece, gx, gy, linkId);
       }
       hoveredTileRef.current = null;
       rebuildHoverPreview();
@@ -566,12 +668,53 @@ export default function QuantumCanvas3D({
       camera.bottom = -frustumHalf;
       camera.updateProjectionMatrix();
       renderer.setSize(w, h);
+      resolutionRef.current.set(w, h);
     });
     resizeObserver.observe(container);
 
     let animFrameId = 0;
     let prevTime = performance.now();
     const tmpVec = new THREE.Vector3();
+    const impactSeenAt = new Map<string, number>();
+
+    const placeLabels = (labels: Map<string, LabelEntry>, w: number, h: number) => {
+      for (const entry of labels.values()) {
+        tmpVec.set(entry.x, entry.y, entry.z);
+        tmpVec.project(camera);
+        const sx = (tmpVec.x * 0.5 + 0.5) * w;
+        const sy = (-tmpVec.y * 0.5 + 0.5) * h;
+        entry.el.style.transform = `translate(${sx}px, ${sy}px) translate(-50%, -100%)`;
+      }
+    };
+
+    const placeAllLabels = () => {
+      const w = renderer.domElement.clientWidth;
+      const h = renderer.domElement.clientHeight;
+      placeLabels(nodeLabelsRef.current, w, h);
+      placeLabels(linkLabelsRef.current, w, h);
+    };
+    placeAllLabelsRef.current = placeAllLabels;
+
+    const drawFlight = (flight: Flight, visualStep: number, highlight: Layer | null) => {
+      const span = Math.max(1, flight.arrivesAtStep - flight.sentAtStep);
+      const progress = THREE.MathUtils.clamp((visualStep - flight.sentAtStep) / span, 0, 1);
+      const fraction = THREE.MathUtils.lerp(flight.startFraction, flight.endFraction, progress);
+      const point = pointOnRoute(spotsRef.current, flight.route, fraction);
+      if (!point) return;
+
+      const dimmed = highlight !== null && highlight !== flight.layer;
+      const isLight = flight.kind !== "message";
+      // Mensagem clássica é um cubo; luz é uma esfera. As duas andam sobre a linha do enlace.
+      const material = dimmed ? mutedMat : isLight || highlight !== null ? blueMat : inkMat;
+      const mesh = new THREE.Mesh(isLight ? orbGeo : bitGeo, material);
+      mesh.position.set(point[0], LINE_Y, point[1]);
+      flightsGroup.add(mesh);
+      if (isLight && !dimmed) {
+        const halo = new THREE.Mesh(haloGeo, haloMat);
+        halo.position.copy(mesh.position);
+        flightsGroup.add(halo);
+      }
+    };
 
     const animate = (now: number) => {
       animFrameId = requestAnimationFrame(animate);
@@ -582,75 +725,25 @@ export default function QuantumCanvas3D({
         core.rotation.y += dt * 0.85;
       }
 
-      while (photonsGroup.children.length > 0) {
-        const child = photonsGroup.children[0];
-        photonsGroup.remove(child);
-        disposeObject3D(child);
-      }
+      const { sim: curSim, stepStartedAt, stepDurationMs, activeLayer: highlight } = latestRef.current;
+      const elapsed = THREE.MathUtils.clamp((now - stepStartedAt) / Math.max(1, stepDurationMs), 0, 1);
+      // O desenho vai do passo anterior ao atual: a simulação anda em passos, o canvas só interpola.
+      const visualStep = curSim.step - 1 + elapsed;
 
-      const activeFlights = photonsListRef.current;
-      const curNodes = propsRef.current.nodes;
+      clearGroup(flightsGroup, false);
+      for (const flight of curSim.flights) drawFlight(flight, visualStep, highlight);
 
-      for (const flight of activeFlights) {
-        const prevProg = flightProgressRef.current.get(flight.id) ?? 0;
-        const nextProg = Math.min(1, prevProg + flight.speed * dt);
-        flightProgressRef.current.set(flight.id, nextProg);
+      clearGroup(impactsGroup);
+      const liveImpacts = new Set<string>();
+      for (const imp of curSim.impacts) {
+        liveImpacts.add(imp.id);
+        if (!impactSeenAt.has(imp.id)) impactSeenAt.set(imp.id, now);
+        const ageSeconds = (now - (impactSeenAt.get(imp.id) ?? now)) / 1000;
+        if (ageSeconds > 0.75) continue;
+        const spot = spotsRef.current.get(imp.nodeId);
+        if (!spot) continue;
 
-        const fromNode = curNodes.find((n) => n.id === flight.fromId);
-        const toNode = curNodes.find((n) => n.id === flight.toId);
-        if (fromNode && toNode) {
-          const [x1, z1] = gridToWorld(fromNode.gridX, fromNode.gridY);
-          const [x2, z2] = gridToWorld(toNode.gridX, toNode.gridY);
-          const px = THREE.MathUtils.lerp(x1, x2, nextProg);
-          const pz = THREE.MathUtils.lerp(z1, z2, nextProg);
-          const py = 0.24;
-
-          const orbGeo = new THREE.SphereGeometry(0.11, 16, 16);
-          const orbMat = new THREE.MeshBasicMaterial({ color: WATER_TANK_BLUE });
-          const orb = new THREE.Mesh(orbGeo, orbMat);
-          orb.position.set(px, py, pz);
-          photonsGroup.add(orb);
-
-          const haloGeo = new THREE.SphereGeometry(0.17, 16, 16);
-          const haloMat = new THREE.MeshBasicMaterial({
-            color: WATER_TANK_BLUE,
-            transparent: true,
-            opacity: 0.22,
-          });
-          const halo = new THREE.Mesh(haloGeo, haloMat);
-          halo.position.copy(orb.position);
-          photonsGroup.add(halo);
-        }
-
-        if (nextProg >= 1 && !arrivedSentRef.current.has(flight.id)) {
-          arrivedSentRef.current.add(flight.id);
-          propsRef.current.onPhotonArrive(flight);
-        }
-      }
-
-      const activeIds = new Set(activeFlights.map((f) => f.id));
-      for (const key of flightProgressRef.current.keys()) {
-        if (!activeIds.has(key)) {
-          flightProgressRef.current.delete(key);
-          arrivedSentRef.current.delete(key);
-        }
-      }
-
-      while (impactsGroup.children.length > 0) {
-        const child = impactsGroup.children[0];
-        impactsGroup.remove(child);
-        disposeObject3D(child);
-      }
-
-      const nowMs = Date.now();
-      for (const imp of impactsListRef.current) {
-        const age = (nowMs - imp.startedAt) / 1000;
-        if (age < 0 || age > 0.75) continue;
-        const targetNode = curNodes.find((n) => n.id === imp.nodeId);
-        if (!targetNode) continue;
-
-        const t = age / 0.75;
-        const [wx, wz] = gridToWorld(targetNode.gridX, targetNode.gridY);
+        const t = ageSeconds / 0.75;
         const radius = 0.55 + t * 1.1;
         const ringGeo = new THREE.RingGeometry(radius, radius + 0.12, 32);
         ringGeo.rotateX(-Math.PI / 2);
@@ -661,22 +754,14 @@ export default function QuantumCanvas3D({
           side: THREE.DoubleSide,
         });
         const ring = new THREE.Mesh(ringGeo, ringMat);
-        ring.position.set(wx, 0.15 + t * 0.4, wz);
+        ring.position.set(spot.x, 0.15 + t * 0.4, spot.z);
         impactsGroup.add(ring);
       }
-
-      const w = renderer.domElement.clientWidth;
-      const h = renderer.domElement.clientHeight;
-      for (const node of curNodes) {
-        const entry = labelsMapRef.current.get(node.id);
-        if (!entry) continue;
-        const [wx, wz] = gridToWorld(node.gridX, node.gridY);
-        tmpVec.set(wx, 1.38, wz);
-        tmpVec.project(camera);
-        const sx = (tmpVec.x * 0.5 + 0.5) * w;
-        const sy = (-tmpVec.y * 0.5 + 0.5) * h;
-        entry.el.style.transform = `translate(${sx}px, ${sy}px) translate(-50%, -100%)`;
+      for (const key of impactSeenAt.keys()) {
+        if (!liveImpacts.has(key)) impactSeenAt.delete(key);
       }
+
+      placeAllLabels();
 
       renderer.render(scene, camera);
     };
@@ -685,6 +770,7 @@ export default function QuantumCanvas3D({
 
     return () => {
       cancelAnimationFrame(animFrameId);
+      placeAllLabelsRef.current = () => {};
       resizeObserver.disconnect();
       domEl.removeEventListener("pointermove", handlePointerMove);
       domEl.removeEventListener("pointerdown", handlePointerDown);
@@ -693,6 +779,8 @@ export default function QuantumCanvas3D({
       domEl.removeEventListener("contextmenu", handleContextMenu);
       domEl.removeEventListener("dragover", handleDragOver);
       domEl.removeEventListener("drop", handleDrop);
+      clearGroup(flightsGroup, false);
+      for (const shared of [orbGeo, haloGeo, bitGeo, blueMat, haloMat, inkMat, mutedMat]) shared.dispose();
       disposeObject3D(scene);
       renderer.dispose();
       if (domEl.parentNode === container) {
@@ -717,43 +805,126 @@ export default function QuantumCanvas3D({
     shadowPlane?.position.set(0, 0.001, 0);
   }, [resetCameraNonce]);
 
+  // A cena só é refeita quando algo visível muda, não a cada passo da simulação.
+  const nodesSignature = useMemo(
+    () =>
+      JSON.stringify([
+        sim.nodes.map((n) => [n.id, n.name, n.gridX, n.gridY, n.role, n.groupId, n.slots.map((s) => s.state).join(",")]),
+        sim.groups,
+        selectedNodeId,
+        selectedGroupId,
+        activeLayer,
+        toolMode,
+      ]),
+    [sim.nodes, sim.groups, selectedNodeId, selectedGroupId, activeLayer, toolMode]
+  );
+  const linksSignature = useMemo(
+    () =>
+      JSON.stringify([
+        sim.links,
+        sim.nodes.map((n) => [n.id, n.gridX, n.gridY, n.groupId]),
+        sim.groups.map((g) => [g.id, g.collapsed]),
+      ]),
+    [sim.links, sim.nodes, sim.groups]
+  );
+  const pairsSignature = useMemo(
+    () =>
+      JSON.stringify([
+        sim.pairs.map((p) => [p.id, p.ends[0].nodeId, p.ends[1].nodeId, p.phase, Math.round(p.fidelity * 20)]),
+        activeLayer,
+      ]),
+    [sim.pairs, activeLayer]
+  );
+
   // Sync 3D Nodes & Labels (clean white architectural hardware + saturated blue accents)
   useEffect(() => {
     const nodesGroup = nodesGroupRef.current;
-    const labelsLayer = labelsLayerRef.current;
+    const labelsLayer = nodeLabelLayerRef.current;
     if (!nodesGroup || !labelsLayer) return;
+    const { sim: curSim, selectedNodeId: selectedId, selectedGroupId: groupSelectedId, activeLayer: highlight } =
+      latestRef.current;
 
-    while (nodesGroup.children.length > 0) {
-      const child = nodesGroup.children[0];
-      nodesGroup.remove(child);
-      disposeObject3D(child);
-    }
+    spotsRef.current = computeSpots(curSim);
+    clearGroup(nodesGroup);
     nodeCoresRef.current = [];
-
     labelsLayer.innerHTML = "";
-    labelsMapRef.current.clear();
+    nodeLabelsRef.current.clear();
 
-    for (const node of nodes) {
-      const [wx, wz] = gridToWorld(node.gridX, node.gridY);
-      const isSelected = node.id === selectedNodeId;
-      const isPendingSrc = node.id === pendingSourceId;
-      const isFull = node.storedQubits.length >= node.memoryCapacity;
+    const addLabel = (key: string, x: number, y: number, z: number, parts: string[], style: string) => {
+      const labelEl = document.createElement("div");
+      labelEl.className = "pointer-events-none absolute top-0 left-0 select-none whitespace-nowrap";
+      const badge = document.createElement("div");
+      badge.className = `flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-semibold ${style}`;
+      parts.forEach((text, index) => {
+        const span = document.createElement("span");
+        if (index > 0) span.className = "tabular-nums text-[10px] opacity-80";
+        span.textContent = text;
+        badge.appendChild(span);
+      });
+      labelEl.appendChild(badge);
+      labelsLayer.appendChild(labelEl);
+      nodeLabelsRef.current.set(key, { el: labelEl, x, y, z });
+    };
+
+    // Uma rede recolhida aparece como um nó só.
+    for (const netGroup of curSim.groups.filter((g) => g.collapsed)) {
+      const members = curSim.nodes.filter((n) => n.groupId === netGroup.id);
+      const spot = members.length > 0 ? spotsRef.current.get(members[0].id) : undefined;
+      if (!spot) continue;
+      const isSelected = netGroup.id === groupSelectedId;
+      const group = new THREE.Group();
+      group.position.set(spot.x, 0, spot.z);
+      group.userData = { kind: "group", groupId: netGroup.id };
+
+      const base = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.95, 1.02, 0.3, 24),
+        new THREE.MeshStandardMaterial({ color: "#ffffff", roughness: 0.75, metalness: 0.05 })
+      );
+      base.position.y = 0.15;
+      base.castShadow = true;
+      base.receiveShadow = true;
+      group.add(base);
+      addCrispEdges(group, base, isSelected ? WATER_TANK_BLUE : "#334155", isSelected ? 1 : 0.75);
+
+      members.forEach((member, index) => {
+        const angle = (index / members.length) * Math.PI * 2;
+        const dot = new THREE.Mesh(
+          new THREE.OctahedronGeometry(0.13, 0),
+          new THREE.MeshStandardMaterial({ color: WATER_TANK_BLUE, roughness: 0.25, metalness: 0.1 })
+        );
+        dot.position.set(Math.cos(angle) * 0.5, 0.5, Math.sin(angle) * 0.5);
+        dot.castShadow = true;
+        group.add(dot);
+      });
+      nodesGroup.add(group);
+      addLabel(
+        netGroup.id,
+        spot.x,
+        1.2,
+        spot.z,
+        [netGroup.name, `${members.length} nós`],
+        isSelected ? "border-[#005CE6] bg-white text-[#005CE6] shadow-sm" : "border-slate-300 bg-white/95 text-slate-900 shadow-sm"
+      );
+    }
+
+    for (const node of curSim.nodes) {
+      const spot = spotsRef.current.get(node.id);
+      if (!spot || spot.groupId) continue;
+      const isSelected = node.id === selectedId;
+      const used = usedSlots(node);
+      const isFull = used >= node.memoryCapacity;
 
       const group = new THREE.Group();
-      group.position.set(wx, 0, wz);
+      group.position.set(spot.x, 0, spot.z);
       group.userData = { kind: "node", nodeId: node.id };
 
       // Crisp cell selection/state outline on the line grid
-      if (isSelected || isPendingSrc || isFull) {
+      if (isSelected || isFull) {
         const frameGeo = new THREE.EdgesGeometry(
           new THREE.BoxGeometry(CELL_SIZE * 0.9, 0.02, CELL_SIZE * 0.9)
         );
         const frameMat = new THREE.LineBasicMaterial({
-          color: isPendingSrc
-            ? "#0f172a"
-            : isSelected
-              ? WATER_TANK_BLUE
-              : "#b45309",
+          color: isSelected ? WATER_TANK_BLUE : "#b45309",
         });
         const frame = new THREE.LineSegments(frameGeo, frameMat);
         frame.position.y = 0.015;
@@ -761,7 +932,8 @@ export default function QuantumCanvas3D({
       }
 
       // Clean white matte base chassis with crisp charcoal edge outline
-      const baseGeo = new THREE.BoxGeometry(1.22, 0.24, 1.22);
+      const baseSize = node.role === "router" ? 1.34 : 1.22;
+      const baseGeo = new THREE.BoxGeometry(baseSize, 0.24, baseSize);
       const baseMat = new THREE.MeshStandardMaterial({
         color: "#ffffff",
         roughness: 0.75,
@@ -792,17 +964,9 @@ export default function QuantumCanvas3D({
       group.add(deck);
       addCrispEdges(group, deck, "#64748b", 0.55);
 
-      // Central quantum core in saturated water-tank blue (or amber when full)
-      const coreColor = isFull ? "#b45309" : WATER_TANK_BLUE;
-      const coreGeo = new THREE.OctahedronGeometry(0.2, 0);
-      const coreMat = new THREE.MeshStandardMaterial({
-        color: coreColor,
-        roughness: 0.25,
-        metalness: 0.1,
-      });
-      const core = new THREE.Mesh(coreGeo, coreMat);
+      // Central quantum core in saturated water-tank blue (or amber when full); a forma indica o tipo do nó
+      const core = buildCore(node.role, isFull ? "#b45309" : WATER_TANK_BLUE);
       core.position.y = 0.64;
-      core.castShadow = true;
       group.add(core);
       nodeCoresRef.current.push(core);
 
@@ -816,21 +980,25 @@ export default function QuantumCanvas3D({
         const angle = (i / cap) * Math.PI * 2 - Math.PI / 4;
         const sx = Math.cos(angle) * slotRadius;
         const sz = Math.sin(angle) * slotRadius;
-        const stored = node.storedQubits[i];
+        const slot = node.slots[i];
 
         const socketMat = new THREE.MeshStandardMaterial({
-          color: "#e2e8f0",
+          color: slot.state === "recharging" ? "#94a3b8" : "#e2e8f0",
           roughness: 0.7,
         });
         const socket = new THREE.Mesh(socketGeo, socketMat);
         socket.position.set(sx, 0.36, sz);
         group.add(socket);
 
-        if (stored) {
+        if (!isSlotFree(slot)) {
+          const dimmed = highlight !== null && slotLayer(slot) !== highlight;
+          const waiting = slot.state === "awaiting-ack";
           const crystalMat = new THREE.MeshStandardMaterial({
-            color: WATER_TANK_BLUE,
+            color: dimmed ? MUTED : WATER_TANK_BLUE,
             roughness: 0.25,
             metalness: 0.08,
+            transparent: waiting,
+            opacity: waiting ? 0.4 : 1,
           });
           const crystal = new THREE.Mesh(occupiedGeo, crystalMat);
           crystal.position.set(sx, 0.48, sz);
@@ -842,76 +1010,156 @@ export default function QuantumCanvas3D({
       nodesGroup.add(group);
 
       // Clean high-contrast WCAG white badge above node
-      const labelEl = document.createElement("div");
-      labelEl.className =
-        "pointer-events-none absolute top-0 left-0 select-none whitespace-nowrap";
-      const used = node.storedQubits.length;
-
       const badgeStyle = isSelected
         ? "border-[#005CE6] bg-white text-[#005CE6] shadow-sm"
         : isFull
           ? "border-amber-700/40 bg-white text-amber-800 shadow-sm"
           : "border-slate-300 bg-white/95 text-slate-900 shadow-sm";
-
-      const labelBadge = document.createElement("div");
-      labelBadge.className = `flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-semibold ${badgeStyle}`;
-
-      const nameSpan = document.createElement("span");
-      nameSpan.textContent = node.name;
-
-      const countSpan = document.createElement("span");
-      countSpan.className = "tabular-nums text-[10px] opacity-80";
-      countSpan.textContent = `${used}/${cap}`;
-
-      labelBadge.appendChild(nameSpan);
-      labelBadge.appendChild(countSpan);
-      labelEl.appendChild(labelBadge);
-
-      labelsLayer.appendChild(labelEl);
-      labelsMapRef.current.set(node.id, { nodeId: node.id, el: labelEl });
+      const tag = ROLE_TAG[node.role];
+      addLabel(
+        node.id,
+        spot.x,
+        1.38,
+        spot.z,
+        [node.name, tag ? `${tag} ${used}/${cap}` : `${used}/${cap}`],
+        badgeStyle
+      );
     }
-  }, [nodes, selectedNodeId, pendingSourceId]);
+    placeAllLabelsRef.current();
+  }, [nodesSignature]);
 
   // Sync 3D Links (clean crisp lines in saturated blue)
   useEffect(() => {
     const linksGroup = linksGroupRef.current;
-    if (!linksGroup) return;
+    const labelsLayer = linkLabelLayerRef.current;
+    if (!linksGroup || !labelsLayer) return;
+    const curSim = latestRef.current.sim;
+    const spots = computeSpots(curSim);
 
-    while (linksGroup.children.length > 0) {
-      const child = linksGroup.children[0];
-      linksGroup.remove(child);
-      disposeObject3D(child);
-    }
+    clearGroup(linksGroup);
+    labelsLayer.innerHTML = "";
+    linkLabelsRef.current.clear();
 
-    for (const link of links) {
-      const src = nodes.find((n) => n.id === link.sourceId);
-      const dst = nodes.find((n) => n.id === link.targetId);
-      if (!src || !dst) continue;
+    for (const link of curSim.links) {
+      const a = spots.get(link.sourceId);
+      const b = spots.get(link.targetId);
+      if (!a || !b) continue;
 
-      const [x1, z1] = gridToWorld(src.gridX, src.gridY);
-      const [x2, z2] = gridToWorld(dst.gridX, dst.gridY);
-
-      const start = new THREE.Vector3(x1, 0.24, z1);
-      const end = new THREE.Vector3(x2, 0.24, z2);
+      const start = new THREE.Vector3(a.x, LINE_Y, a.z);
+      const end = new THREE.Vector3(b.x, LINE_Y, b.z);
       const dist = start.distanceTo(end);
+      // Enlaces internos de uma rede recolhida ficam escondidos.
       if (dist < 0.01) continue;
 
       const mid = start.clone().add(end).multiplyScalar(0.5);
+      const direction = end.clone().sub(start).normalize();
+      const radius = link.quality === "good" ? 0.045 : link.quality === "medium" ? 0.035 : 0.025;
 
-      const tubeGeo = new THREE.CylinderGeometry(0.04, 0.04, dist, 8);
+      const tubeGeo = new THREE.CylinderGeometry(radius, radius, dist, 8);
       const tubeMat = new THREE.MeshBasicMaterial({
         color: WATER_TANK_BLUE,
+        transparent: link.quality !== "good",
+        opacity: link.quality === "good" ? 1 : link.quality === "medium" ? 0.7 : 0.45,
       });
       const tube = new THREE.Mesh(tubeGeo, tubeMat);
       tube.position.copy(mid);
-      tube.quaternion.setFromUnitVectors(
-        new THREE.Vector3(0, 1, 0),
-        end.clone().sub(start).normalize()
-      );
+      tube.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), direction);
       tube.userData = { kind: "link", linkId: link.id };
       linksGroup.add(tube);
+
+      // Estação no meio do enlace: caixa para a medição (BSM), octaedro para a fonte.
+      if (link.kind !== "direct") {
+        const station =
+          link.kind === "bsm-middle"
+            ? new THREE.Mesh(
+                new THREE.BoxGeometry(0.42, 0.3, 0.42),
+                new THREE.MeshStandardMaterial({ color: "#ffffff", roughness: 0.7 })
+              )
+            : new THREE.Mesh(
+                new THREE.OctahedronGeometry(0.2, 0),
+                new THREE.MeshStandardMaterial({ color: WATER_TANK_BLUE, roughness: 0.25 })
+              );
+        station.position.set(mid.x, LINE_Y, mid.z);
+        station.castShadow = true;
+        station.userData = { kind: "link", linkId: link.id };
+        linksGroup.add(station);
+        addCrispEdges(linksGroup, station, WATER_TANK_BLUE, 1);
+      }
+
+      if (link.eavesdropper) {
+        const spy = new THREE.Mesh(
+          new THREE.ConeGeometry(0.16, 0.34, 4),
+          new THREE.MeshStandardMaterial({ color: INK, roughness: 0.4 })
+        );
+        const at = start.clone().lerp(end, 0.28);
+        spy.position.set(at.x, LINE_Y + 0.3, at.z);
+        spy.rotation.x = Math.PI;
+        linksGroup.add(spy);
+      }
+
+      const parts = [String(linkLength(curSim, link))];
+      if (link.kind === "bsm-middle") parts.unshift("BSM");
+      if (link.kind === "source-middle") parts.unshift("Fonte");
+      if (link.eavesdropper) parts.push("Espião");
+      const labelEl = document.createElement("div");
+      labelEl.className = "pointer-events-none absolute top-0 left-0 select-none whitespace-nowrap";
+      const badge = document.createElement("div");
+      badge.className =
+        "tabular-nums rounded-full border border-slate-200 bg-white/90 px-1.5 text-[10px] font-semibold text-slate-700";
+      badge.textContent = parts.join(" · ");
+      labelEl.appendChild(badge);
+      labelsLayer.appendChild(labelEl);
+      linkLabelsRef.current.set(link.id, { el: labelEl, x: mid.x, y: LINE_Y + 0.42, z: mid.z });
     }
-  }, [links, nodes]);
+    placeAllLabelsRef.current();
+  }, [linksSignature]);
+
+  // Pares entrelaçados: linha tracejada entre os dois nós, mais forte quanto maior a fidelidade.
+  useEffect(() => {
+    const pairsGroup = pairsGroupRef.current;
+    if (!pairsGroup) return;
+    const { sim: curSim, activeLayer: highlight } = latestRef.current;
+    const spots = computeSpots(curSim);
+    clearGroup(pairsGroup);
+
+    const countByEnds = new Map<string, number>();
+    for (const pair of curSim.pairs) {
+      const a = spots.get(pair.ends[0].nodeId);
+      const b = spots.get(pair.ends[1].nodeId);
+      if (!a || !b) continue;
+      const start = new THREE.Vector3(a.x, PAIR_Y, a.z);
+      const end = new THREE.Vector3(b.x, PAIR_Y, b.z);
+      if (start.distanceTo(end) < 0.01) continue;
+
+      // Vários pares entre os mesmos nós ficam lado a lado.
+      const key = [pair.ends[0].nodeId, pair.ends[1].nodeId].sort().join("|");
+      const index = countByEnds.get(key) ?? 0;
+      countByEnds.set(key, index + 1);
+      const side = new THREE.Vector3(-(end.z - start.z), 0, end.x - start.x).normalize();
+      if (pair.ends[0].nodeId > pair.ends[1].nodeId) side.negate();
+      const offset = (index % 2 === 0 ? 1 : -1) * Math.ceil(index / 2) * 0.13;
+      start.addScaledVector(side, offset);
+      end.addScaledVector(side, offset);
+
+      const dimmed = highlight !== null && pairLayer(pair) !== highlight;
+      const strength = THREE.MathUtils.clamp((pair.fidelity - 0.5) / 0.5, 0, 1);
+      const geometry = new LineGeometry();
+      geometry.setPositions([start.x, start.y, start.z, end.x, end.y, end.z]);
+      const material = new LineMaterial({
+        color: dimmed ? MUTED : WATER_TANK_BLUE,
+        linewidth: pair.phase === "delivered" ? 3.2 : 2.2,
+        dashed: true,
+        dashSize: 0.3,
+        gapSize: pair.phase === "pending" ? 0.42 : 0.2,
+        transparent: true,
+        opacity: pair.phase === "pending" ? 0.35 : 0.4 + 0.6 * strength,
+      });
+      material.resolution.copy(resolutionRef.current);
+      const line = new Line2(geometry, material);
+      line.computeLineDistances();
+      pairsGroup.add(line);
+    }
+  }, [pairsSignature, linksSignature]);
 
   return (
     <div className="relative h-full w-full overflow-hidden bg-white">
@@ -919,7 +1167,10 @@ export default function QuantumCanvas3D({
       <div
         ref={labelsLayerRef}
         className="pointer-events-none absolute inset-0 overflow-hidden"
-      />
+      >
+        <div ref={linkLabelLayerRef} />
+        <div ref={nodeLabelLayerRef} />
+      </div>
     </div>
   );
 }
