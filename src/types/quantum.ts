@@ -2,6 +2,7 @@ export type QubitBasisState = "0" | "1" | "superposition";
 
 export type ToolMode =
   | "select"
+  | "pan"
   | "add-node"
   | "connect"
   | "send-photon"
