@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { Atom, GripVertical, PlusSquare } from "lucide-react";
 import LeftDrawer from "@/components/LeftDrawer";
+import NodeFloatingMenu from "@/components/NodeFloatingMenu";
 import NodeInspector from "@/components/NodeInspector";
 import QuantumCanvas3D from "@/components/QuantumCanvas3D";
 import Toolbar from "@/components/Toolbar";
@@ -57,6 +58,7 @@ export default function HomePage() {
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(
     initial.nodes[0]?.id ?? null
   );
+  const [floatingMenuOpen, setFloatingMenuOpen] = useState(false);
   const [pendingSourceId, setPendingSourceId] = useState<string | null>(null);
   const [emitState, setEmitState] = useState<QubitBasisState>("superposition");
   const [resetCameraNonce, setResetCameraNonce] = useState(0);
@@ -79,6 +81,7 @@ export default function HomePage() {
   const handleSelectMode = useCallback((mode: ToolMode) => {
     setToolMode(mode);
     setPendingSourceId(null);
+    setFloatingMenuOpen(false);
   }, []);
 
   const launchPhoton = useCallback(
@@ -198,6 +201,7 @@ export default function HomePage() {
 
       if (toolMode === "select") {
         setSelectedNodeId(null);
+        setFloatingMenuOpen(false);
       } else {
         setPendingSourceId(null);
       }
@@ -216,7 +220,10 @@ export default function HomePage() {
       setPhotons((prev) =>
         prev.filter((p) => p.fromId !== nodeId && p.toId !== nodeId)
       );
-      if (selectedNodeId === nodeId) setSelectedNodeId(null);
+      if (selectedNodeId === nodeId) {
+        setSelectedNodeId(null);
+        setFloatingMenuOpen(false);
+      }
       if (pendingSourceId === nodeId) setPendingSourceId(null);
       pushEvent("info", `${target.name} removido`);
     },
@@ -260,9 +267,34 @@ export default function HomePage() {
         handleDeleteNode(nodeId);
         return;
       }
+      if (selectedNodeId !== nodeId) {
+        setFloatingMenuOpen(false);
+      }
       setSelectedNodeId(nodeId);
     },
-    [handleDeleteNode, toolMode]
+    [handleDeleteNode, selectedNodeId, toolMode]
+  );
+
+  const canMoveNodeTo = useCallback(
+    (nodeId: string, gridX: number, gridY: number) =>
+      !nodes.some(
+        (n) => n.id !== nodeId && n.gridX === gridX && n.gridY === gridY
+      ),
+    [nodes]
+  );
+
+  const handleMoveNode = useCallback(
+    (nodeId: string, gridX: number, gridY: number) => {
+      if (!canMoveNodeTo(nodeId, gridX, gridY)) return;
+      const target = nodes.find((n) => n.id === nodeId);
+      setNodes((prev) =>
+        prev.map((n) => (n.id === nodeId ? { ...n, gridX, gridY } : n))
+      );
+      if (target) {
+        pushEvent("info", `${target.name} movido para (${gridX}, ${gridY})`);
+      }
+    },
+    [canMoveNodeTo, nodes, pushEvent]
   );
 
   const handleRenameNode = useCallback((nodeId: string, name: string) => {
@@ -337,6 +369,7 @@ export default function HomePage() {
     setImpacts([]);
     setStats({ sent: 0, captured: 0, rejected: 0 });
     setSelectedNodeId(fresh.nodes[0]?.id ?? null);
+    setFloatingMenuOpen(false);
     setPendingSourceId(null);
     setToolMode("select");
     setResetCameraNonce((n) => n + 1);
@@ -348,10 +381,16 @@ export default function HomePage() {
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
 
       if (e.key === "1") handleSelectMode("select");
+      else if (e.key === "2" || e.key.toLowerCase() === "h")
+        handleSelectMode("pan");
       else if (e.key === "5") handleSelectMode("delete");
       else if (e.key === "Escape") {
-        setPendingSourceId(null);
-        setToolMode("select");
+        if (floatingMenuOpen) {
+          setFloatingMenuOpen(false);
+        } else {
+          setPendingSourceId(null);
+          setToolMode("select");
+        }
       } else if (
         (e.key === "Delete" || e.key === "Backspace") &&
         selectedNodeId
@@ -361,7 +400,7 @@ export default function HomePage() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleDeleteNode, handleSelectMode, selectedNodeId]);
+  }, [floatingMenuOpen, handleDeleteNode, handleSelectMode, selectedNodeId]);
 
   const selectedNode = useMemo(
     () => nodes.find((n) => n.id === selectedNodeId) ?? null,
@@ -399,12 +438,27 @@ export default function HomePage() {
           selectedNodeId={selectedNodeId}
           pendingSourceId={pendingSourceId}
           resetCameraNonce={resetCameraNonce}
+          selectedNodeOverlay={
+            selectedNode ? (
+              <NodeFloatingMenu
+                node={selectedNode}
+                isOpen={floatingMenuOpen}
+                canMoveTo={(gx, gy) => canMoveNodeTo(selectedNode.id, gx, gy)}
+                onToggleOpen={() => setFloatingMenuOpen((v) => !v)}
+                onClose={() => setFloatingMenuOpen(false)}
+                onMoveNode={handleMoveNode}
+                onClearAllMemory={handleClearAllMemory}
+                onDeleteNode={handleDeleteNode}
+              />
+            ) : null
+          }
           onTileClick={handleTileClick}
           onDropNewNode={placeNodeAt}
           onNodeClick={handleNodeClick}
           onLinkClick={handleLinkClick}
           onBackgroundClick={() => {
             setPendingSourceId(null);
+            setFloatingMenuOpen(false);
             if (toolMode === "select") setSelectedNodeId(null);
           }}
           onPhotonArrive={handlePhotonArrive}
@@ -475,7 +529,10 @@ export default function HomePage() {
           availableTargets={availableTargets}
           emitState={emitState}
           onEmitStateChange={setEmitState}
-          onClose={() => setSelectedNodeId(null)}
+          onClose={() => {
+            setSelectedNodeId(null);
+            setFloatingMenuOpen(false);
+          }}
           onRenameNode={handleRenameNode}
           onChangeCapacity={handleChangeCapacity}
           onClearSlot={handleClearSlot}
