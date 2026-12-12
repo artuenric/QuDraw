@@ -1,7 +1,13 @@
 "use client";
 
 import React from "react";
-import { Crosshair, MousePointer, RotateCcw, Trash2 } from "lucide-react";
+import {
+  Crosshair,
+  Hand,
+  MousePointer,
+  RotateCcw,
+  Trash2,
+} from "lucide-react";
 import type { ToolMode } from "@/types/quantum";
 
 interface ToolbarProps {
@@ -18,6 +24,7 @@ export default function Toolbar({
   onResetExample,
 }: ToolbarProps) {
   const selectActive = toolMode === "select";
+  const panActive = toolMode === "pan";
   const deleteActive = toolMode === "delete";
 
   return (
@@ -35,6 +42,21 @@ export default function Toolbar({
       >
         <MousePointer className="h-3.5 w-3.5 shrink-0" />
         <span>Selecionar</span>
+      </button>
+
+      <button
+        type="button"
+        onClick={() => onSelectMode("pan")}
+        aria-pressed={panActive}
+        title="Navegar câmera (2 ou H)"
+        className={`flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition-colors ${
+          panActive
+            ? "border-[#005CE6] bg-[#005CE6] text-white"
+            : "border-transparent text-slate-700 hover:bg-slate-100 hover:text-slate-900"
+        }`}
+      >
+        <Hand className="h-3.5 w-3.5 shrink-0" />
+        <span>Navegar</span>
       </button>
 
       <button

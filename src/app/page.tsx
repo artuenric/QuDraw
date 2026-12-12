@@ -5,6 +5,7 @@ import { Atom } from "lucide-react";
 import BottomBar from "@/components/BottomBar";
 import GroupPanel from "@/components/GroupPanel";
 import LeftDrawer from "@/components/LeftDrawer";
+import NodeFloatingMenu from "@/components/NodeFloatingMenu";
 import NodeInspector from "@/components/NodeInspector";
 import QuantumCanvas3D from "@/components/QuantumCanvas3D";
 import Toolbar from "@/components/Toolbar";
@@ -72,6 +73,7 @@ export default function HomePage() {
   const [addRole, setAddRole] = useState<NodeRole>("end");
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(sim.nodes[0]?.id ?? null);
   const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
+  const [floatingMenuOpen, setFloatingMenuOpen] = useState(false);
   const [emitState, setEmitState] = useState<QubitBasisState>("superposition");
   const [resetCameraNonce, setResetCameraNonce] = useState(0);
   const [activeLayer, setActiveLayer] = useState<Layer | null>(null);
@@ -108,6 +110,7 @@ export default function HomePage() {
     setClock(IDLE_CLOCK);
     setToolMode("select");
     setSelectedGroupId(null);
+    setFloatingMenuOpen(false);
     const selected = selectName ? next.nodes.find((n) => n.name === selectName) : next.nodes[0];
     setSelectedNodeId(selected?.id ?? null);
     setResetCameraNonce((n) => n + 1);
@@ -231,6 +234,7 @@ export default function HomePage() {
 
   const handleSelectMode = useCallback((mode: ToolMode) => {
     setToolMode(mode);
+    setFloatingMenuOpen(false);
   }, []);
 
   const handlePickPiece = useCallback(
@@ -252,6 +256,7 @@ export default function HomePage() {
     setSim(result.state);
     setSelectedNodeId(result.nodeId);
     setSelectedGroupId(null);
+    setFloatingMenuOpen(false);
     setToolMode("select");
   }, []);
 
@@ -264,6 +269,7 @@ export default function HomePage() {
       if (toolMode === "select") {
         setSelectedNodeId(null);
         setSelectedGroupId(null);
+        setFloatingMenuOpen(false);
       }
     },
     [addRole, placeNodeAt, toolMode]
@@ -283,7 +289,13 @@ export default function HomePage() {
   const handleDeleteNode = useCallback(
     (nodeId: string) => {
       apply((s) => actions.removeNode(s, nodeId));
-      setSelectedNodeId((current) => (current === nodeId ? null : current));
+      setSelectedNodeId((current) => {
+        if (current === nodeId) {
+          setFloatingMenuOpen(false);
+          return null;
+        }
+        return current;
+      });
     },
     [apply]
   );
@@ -294,10 +306,28 @@ export default function HomePage() {
         handleDeleteNode(nodeId);
         return;
       }
+      if (selectedNodeId !== nodeId) {
+        setFloatingMenuOpen(false);
+      }
       setSelectedNodeId(nodeId);
       setSelectedGroupId(null);
     },
-    [handleDeleteNode, toolMode]
+    [handleDeleteNode, selectedNodeId, toolMode]
+  );
+
+  const canMoveNodeTo = useCallback(
+    (nodeId: string, gridX: number, gridY: number) =>
+      !sim.nodes.some(
+        (n) => n.id !== nodeId && n.gridX === gridX && n.gridY === gridY
+      ),
+    [sim.nodes]
+  );
+
+  const handleClearAllMemory = useCallback(
+    (nodeId: string) => {
+      apply((s) => actions.clearMemory(s, nodeId));
+    },
+    [apply]
   );
 
   const handleGroupClick = useCallback(
@@ -325,6 +355,7 @@ export default function HomePage() {
   );
 
   const handleBackgroundClick = useCallback(() => {
+    setFloatingMenuOpen(false);
     if (toolMode !== "select") return;
     setSelectedNodeId(null);
     setSelectedGroupId(null);
@@ -366,17 +397,25 @@ export default function HomePage() {
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
 
       if (e.key === "1") handleSelectMode("select");
+      else if (e.key === "2" || e.key.toLowerCase() === "h")
+        handleSelectMode("pan");
       else if (e.key === "5") handleSelectMode("delete");
-      else if (e.key === "Escape") setToolMode("select");
-      else if ((e.key === "Delete" || e.key === "Backspace") && selectedNodeId) handleDeleteNode(selectedNodeId);
-      else if (e.key === " " && tag !== "BUTTON" && tag !== "A") {
+      else if (e.key === "Escape") {
+        if (floatingMenuOpen) {
+          setFloatingMenuOpen(false);
+        } else {
+          setToolMode("select");
+        }
+      } else if ((e.key === "Delete" || e.key === "Backspace") && selectedNodeId) {
+        handleDeleteNode(selectedNodeId);
+      } else if (e.key === " " && tag !== "BUTTON" && tag !== "A") {
         e.preventDefault();
         setRunning((value) => !value);
       } else if (e.key === "ArrowRight" && !running) stepOnce();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleDeleteNode, handleSelectMode, running, selectedNodeId, stepOnce]);
+  }, [floatingMenuOpen, handleDeleteNode, handleSelectMode, running, selectedNodeId, stepOnce]);
 
   const selectedNode = sim.nodes.find((n) => n.id === selectedNodeId) ?? null;
   // A node inside a collapsed network shows the network's panel instead.
@@ -396,6 +435,20 @@ export default function HomePage() {
           resetCameraNonce={resetCameraNonce}
           stepStartedAt={clock.startedAt}
           stepDurationMs={clock.durationMs}
+          selectedNodeOverlay={
+            selectedNode && !shownGroup ? (
+              <NodeFloatingMenu
+                node={selectedNode}
+                isOpen={floatingMenuOpen}
+                canMoveTo={(gx, gy) => canMoveNodeTo(selectedNode.id, gx, gy)}
+                onToggleOpen={() => setFloatingMenuOpen((v) => !v)}
+                onClose={() => setFloatingMenuOpen(false)}
+                onMoveNode={handleMoveNode}
+                onClearAllMemory={handleClearAllMemory}
+                onDeleteNode={handleDeleteNode}
+              />
+            ) : null
+          }
           onTileClick={handleTileClick}
           onDropPiece={handleDropPiece}
           onNodeClick={handleNodeClick}
@@ -470,10 +523,12 @@ export default function HomePage() {
           onClose={() => {
             setSelectedGroupId(null);
             setSelectedNodeId(null);
+            setFloatingMenuOpen(false);
           }}
           onSelectNode={(nodeId) => {
             setSelectedNodeId(nodeId);
             setSelectedGroupId(null);
+            setFloatingMenuOpen(false);
           }}
         />
       ) : (
@@ -486,7 +541,10 @@ export default function HomePage() {
             emitState={emitState}
             apply={apply}
             onEmitStateChange={setEmitState}
-            onClose={() => setSelectedNodeId(null)}
+            onClose={() => {
+              setSelectedNodeId(null);
+              setFloatingMenuOpen(false);
+            }}
             onDeleteNode={handleDeleteNode}
           />
         )

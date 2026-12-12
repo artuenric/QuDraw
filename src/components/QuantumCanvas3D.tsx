@@ -6,6 +6,14 @@ import { Line2 } from "three/addons/lines/Line2.js";
 import { LineGeometry } from "three/addons/lines/LineGeometry.js";
 import { LineMaterial } from "three/addons/lines/LineMaterial.js";
 import { CELL_SIZE, gridToWorld, worldToGrid } from "@/lib/quantum-sim";
+import {
+  NODE_DIMENSIONS,
+  WATER_TANK_BLUE,
+  addCrispEdges,
+  buildQuantumNodeMesh,
+  disposeObject3D,
+  type SlotIndicator,
+} from "@/lib/quantum-meshes";
 import { isSlotFree, linkLength, usedSlots } from "@/lib/sim-state";
 import type {
   BellPair,
@@ -30,6 +38,7 @@ interface QuantumCanvas3DProps {
   /** Momento, em performance.now(), em que o passo atual começou. */
   stepStartedAt: number;
   stepDurationMs: number;
+  selectedNodeOverlay?: React.ReactNode;
   onTileClick: (gridX: number, gridY: number) => void;
   onDropPiece: (piece: PieceKind, gridX: number, gridY: number, linkId: string | null) => void;
   onNodeClick: (nodeId: string) => void;
@@ -53,7 +62,6 @@ interface Spot {
   groupId: string | null;
 }
 
-const WATER_TANK_BLUE = "#005CE6";
 const MUTED = "#cbd5e1";
 const INK = "#0f172a";
 const LINE_Y = 0.24;
@@ -111,23 +119,10 @@ function frameNetwork(
   return { target: new THREE.Vector3(worldX, 0, worldZ), zoom };
 }
 const GRID_SPAN = 240;
-const GRID_DIVISIONS = GRID_SPAN / CELL_SIZE; // 120 (even -> lines align on multiples of CELL_SIZE)
+const GRID_DIVISIONS = GRID_SPAN / CELL_SIZE;
 
 const PIECES: PieceKind[] = ["end", "repeater", "router", "trusted", "bsm", "source"];
 const ROLE_TAG: Record<NodeRole, string> = { end: "", repeater: "REP", router: "ROT", trusted: "CONF" };
-
-function disposeObject3D(obj: THREE.Object3D) {
-  obj.traverse((child) => {
-    if (child instanceof THREE.Mesh || child instanceof THREE.Line) {
-      child.geometry?.dispose();
-      if (Array.isArray(child.material)) {
-        child.material.forEach((m) => m.dispose());
-      } else {
-        child.material?.dispose();
-      }
-    }
-  });
-}
 
 function clearGroup(group: THREE.Group, dispose = true) {
   while (group.children.length > 0) {
@@ -135,25 +130,6 @@ function clearGroup(group: THREE.Group, dispose = true) {
     group.remove(child);
     if (dispose) disposeObject3D(child);
   }
-}
-
-function addCrispEdges(
-  parent: THREE.Object3D,
-  mesh: THREE.Mesh,
-  color = "#475569",
-  opacity = 0.7
-) {
-  const edgeGeo = new THREE.EdgesGeometry(mesh.geometry, 25);
-  const edgeMat = new THREE.LineBasicMaterial({
-    color,
-    transparent: opacity < 1,
-    opacity,
-  });
-  const edges = new THREE.LineSegments(edgeGeo, edgeMat);
-  edges.position.copy(mesh.position);
-  edges.rotation.copy(mesh.rotation);
-  edges.scale.copy(mesh.scale);
-  parent.add(edges);
 }
 
 /** Camada que controla um slot, conforme o estado dele. */
@@ -220,33 +196,6 @@ function pointOnRoute(spots: Map<string, Spot>, route: string[], fraction: numbe
   return null;
 }
 
-function buildCore(role: NodeRole, color: string): THREE.Object3D {
-  const material = new THREE.MeshStandardMaterial({ color, roughness: 0.25, metalness: 0.1 });
-  const core = new THREE.Group();
-  const add = (geometry: THREE.BufferGeometry, y = 0, flip = false) => {
-    const mesh = new THREE.Mesh(geometry, material);
-    mesh.position.y = y;
-    if (flip) mesh.rotation.x = Math.PI;
-    mesh.castShadow = true;
-    core.add(mesh);
-  };
-  if (role === "repeater") {
-    // Dois cones unidos pela ponta: o que entra de um lado sai do outro.
-    add(new THREE.ConeGeometry(0.19, 0.22, 4), 0.11, true);
-    add(new THREE.ConeGeometry(0.19, 0.22, 4), -0.11);
-  } else if (role === "router") {
-    add(new THREE.BoxGeometry(0.3, 0.3, 0.3));
-  } else if (role === "trusted") {
-    add(new THREE.CylinderGeometry(0.16, 0.16, 0.26, 16));
-    const ring = new THREE.Mesh(new THREE.TorusGeometry(0.22, 0.025, 8, 24), material);
-    ring.rotation.x = Math.PI / 2;
-    core.add(ring);
-  } else {
-    add(new THREE.OctahedronGeometry(0.2, 0));
-  }
-  return core;
-}
-
 export default function QuantumCanvas3D(props: QuantumCanvas3DProps) {
   const {
     sim,
@@ -255,10 +204,11 @@ export default function QuantumCanvas3D(props: QuantumCanvas3DProps) {
     selectedGroupId,
     activeLayer,
     resetCameraNonce,
+    selectedNodeOverlay,
   } = props;
-
   const containerRef = useRef<HTMLDivElement | null>(null);
   const labelsLayerRef = useRef<HTMLDivElement | null>(null);
+  const selectedOverlayRef = useRef<HTMLDivElement | null>(null);
 
   const latestRef = useRef(props);
   const spotsRef = useRef<Map<string, Spot>>(new Map());
@@ -267,6 +217,7 @@ export default function QuantumCanvas3D(props: QuantumCanvas3DProps) {
   });
 
   const cameraRef = useRef<THREE.OrthographicCamera | null>(null);
+  const rendererDomRef = useRef<HTMLCanvasElement | null>(null);
   const camTargetRef = useRef<THREE.Vector3>(DEFAULT_TARGET.clone());
   const camZoomRef = useRef<number>(DEFAULT_ZOOM);
 
@@ -277,13 +228,13 @@ export default function QuantumCanvas3D(props: QuantumCanvas3DProps) {
   const pairsGroupRef = useRef<THREE.Group | null>(null);
   const resolutionRef = useRef(new THREE.Vector2(1, 1));
 
-  const nodeCoresRef = useRef<THREE.Object3D[]>([]);
   const nodeLabelsRef = useRef<Map<string, LabelEntry>>(new Map());
   const linkLabelsRef = useRef<Map<string, LabelEntry>>(new Map());
   const nodeLabelLayerRef = useRef<HTMLDivElement | null>(null);
   const linkLabelLayerRef = useRef<HTMLDivElement | null>(null);
   /** Reposiciona os rótulos na hora, sem esperar o próximo quadro. */
   const placeAllLabelsRef = useRef<() => void>(() => {});
+  const isPanningRef = useRef(false);
 
   const hoveredTileRef = useRef<{ x: number; y: number } | null>(null);
   const hoveredNodeIdRef = useRef<string | null>(null);
@@ -324,6 +275,7 @@ export default function QuantumCanvas3D(props: QuantumCanvas3DProps) {
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     container.appendChild(renderer.domElement);
+    rendererDomRef.current = renderer.domElement;
 
     // Clean daylight studio lighting on white
     const ambientLight = new THREE.AmbientLight("#ffffff", 1.35);
@@ -358,7 +310,7 @@ export default function QuantumCanvas3D(props: QuantumCanvas3DProps) {
     scene.add(gridHelper);
     gridHelperRef.current = gridHelper;
 
-    // Subtle ground shadow catcher (completely transparent except soft node shadows)
+    // Subtle ground shadow catcher
     const shadowGeo = new THREE.PlaneGeometry(GRID_SPAN, GRID_SPAN);
     shadowGeo.rotateX(-Math.PI / 2);
     const shadowMat = new THREE.ShadowMaterial({
@@ -405,12 +357,28 @@ export default function QuantumCanvas3D(props: QuantumCanvas3DProps) {
     const raycaster = new THREE.Raycaster();
     const pointerNdc = new THREE.Vector2();
 
-    let isPanning = false;
     let panStartX = 0;
     let panStartY = 0;
     let pointerDownPos = { x: 0, y: 0 };
     let dragNodeId: string | null = null;
     let isDraggingNode = false;
+
+    const syncCursor = () => {
+      if (isPanningRef.current || isDraggingNode) {
+        renderer.domElement.style.cursor = "grabbing";
+        return;
+      }
+      if (latestRef.current.toolMode === "pan") {
+        renderer.domElement.style.cursor = "grab";
+        return;
+      }
+      const isInteractiveHover =
+        hoveredNodeIdRef.current ||
+        (latestRef.current.toolMode === "add-node" && hoveredTileRef.current);
+      renderer.domElement.style.cursor = isInteractiveHover
+        ? "pointer"
+        : "default";
+    };
 
     const setNdc = (clientX: number, clientY: number) => {
       const rect = renderer.domElement.getBoundingClientRect();
@@ -449,6 +417,7 @@ export default function QuantumCanvas3D(props: QuantumCanvas3DProps) {
     const rebuildHoverPreview = () => {
       clearGroup(hoverGroup);
       const { sim: curSim, toolMode: mode } = latestRef.current;
+      if (mode === "pan") return;
       const hTile = hoveredTileRef.current;
       if (!hTile) return;
       const [wx, wz] = gridToWorld(hTile.x, hTile.y);
@@ -469,14 +438,18 @@ export default function QuantumCanvas3D(props: QuantumCanvas3DProps) {
         hoverGroup.add(square);
 
         if (!occupied) {
-          const ghostGeo = new THREE.BoxGeometry(1.16, 0.34, 1.16);
+          const ghostGeo = new THREE.BoxGeometry(
+            NODE_DIMENSIONS.width,
+            NODE_DIMENSIONS.height,
+            NODE_DIMENSIONS.depth
+          );
           const ghostMat = new THREE.MeshStandardMaterial({
             color: WATER_TANK_BLUE,
             transparent: true,
             opacity: 0.2,
           });
           const ghost = new THREE.Mesh(ghostGeo, ghostMat);
-          ghost.position.set(wx, 0.18, wz);
+          ghost.position.set(wx, NODE_DIMENSIONS.height / 2, wz);
           hoverGroup.add(ghost);
           addCrispEdges(hoverGroup, ghost, WATER_TANK_BLUE, 0.85);
         }
@@ -497,7 +470,7 @@ export default function QuantumCanvas3D(props: QuantumCanvas3DProps) {
     };
 
     const handlePointerMove = (e: PointerEvent) => {
-      if (isPanning) {
+      if (isPanningRef.current) {
         const dx = e.clientX - panStartX;
         const dy = e.clientY - panStartY;
         panStartX = e.clientX;
@@ -521,9 +494,10 @@ export default function QuantumCanvas3D(props: QuantumCanvas3DProps) {
         camera.position.copy(camTargetRef.current).add(DEFAULT_CAM_OFFSET);
         camera.lookAt(camTargetRef.current);
 
-        // Keep infinite line grid & key light centered under the camera target
-        const snapX = Math.round(camTargetRef.current.x / CELL_SIZE) * CELL_SIZE;
-        const snapZ = Math.round(camTargetRef.current.z / CELL_SIZE) * CELL_SIZE;
+        const snapX =
+          Math.round(camTargetRef.current.x / CELL_SIZE) * CELL_SIZE;
+        const snapZ =
+          Math.round(camTargetRef.current.z / CELL_SIZE) * CELL_SIZE;
         gridHelper.position.set(snapX, 0, snapZ);
         shadowPlane.position.set(snapX, 0.001, snapZ);
         keyLight.position.set(snapX + 18, 30, snapZ + 14);
@@ -548,23 +522,22 @@ export default function QuantumCanvas3D(props: QuantumCanvas3DProps) {
         hoveredTileRef.current = null;
       }
 
-      renderer.domElement.style.cursor = isDraggingNode
-        ? "grabbing"
-        : hoveredNodeIdRef.current ||
-            (latestRef.current.toolMode === "add-node" && hoveredTileRef.current)
-          ? "pointer"
-          : "grab";
-
+      syncCursor();
       rebuildHoverPreview();
     };
 
     const handlePointerDown = (e: PointerEvent) => {
       pointerDownPos = { x: e.clientX, y: e.clientY };
-      if (e.button === 1 || e.button === 2 || (e.button === 0 && e.shiftKey)) {
-        isPanning = true;
+      const shouldPan =
+        e.button === 1 ||
+        e.button === 2 ||
+        (e.button === 0 && (e.shiftKey || latestRef.current.toolMode === "pan"));
+
+      if (shouldPan) {
+        isPanningRef.current = true;
         panStartX = e.clientX;
         panStartY = e.clientY;
-        renderer.domElement.style.cursor = "grabbing";
+        syncCursor();
         return;
       }
       if (e.button === 0 && latestRef.current.toolMode === "select") {
@@ -574,9 +547,9 @@ export default function QuantumCanvas3D(props: QuantumCanvas3DProps) {
     };
 
     const handlePointerUp = (e: PointerEvent) => {
-      if (isPanning) {
-        isPanning = false;
-        renderer.domElement.style.cursor = "grab";
+      if (isPanningRef.current) {
+        isPanningRef.current = false;
+        syncCursor();
         return;
       }
 
@@ -591,15 +564,19 @@ export default function QuantumCanvas3D(props: QuantumCanvas3DProps) {
           const [gx, gy] = worldToGrid(groundHitPoint.x, groundHitPoint.z);
           latestRef.current.onMoveNode(draggedId, gx, gy);
         }
+        syncCursor();
         rebuildHoverPreview();
         return;
       }
+
+      if (e.target !== renderer.domElement) return;
 
       const dist = Math.hypot(
         e.clientX - pointerDownPos.x,
         e.clientY - pointerDownPos.y
       );
-      if (dist > 6 || e.button !== 0 || e.target !== renderer.domElement) return;
+      if (dist > 6 || e.button !== 0) return;
+      if (latestRef.current.toolMode === "pan") return;
 
       setNdc(e.clientX, e.clientY);
 
@@ -697,6 +674,11 @@ export default function QuantumCanvas3D(props: QuantumCanvas3DProps) {
       rebuildHoverPreview();
     };
 
+    const handleWindowBlur = () => {
+      isPanningRef.current = false;
+      syncCursor();
+    };
+
     const domEl = renderer.domElement;
     domEl.addEventListener("pointermove", handlePointerMove);
     domEl.addEventListener("pointerdown", handlePointerDown);
@@ -705,6 +687,7 @@ export default function QuantumCanvas3D(props: QuantumCanvas3DProps) {
     domEl.addEventListener("contextmenu", handleContextMenu);
     domEl.addEventListener("dragover", handleDragOver);
     domEl.addEventListener("drop", handleDrop);
+    window.addEventListener("blur", handleWindowBlur);
 
     const resizeObserver = new ResizeObserver(() => {
       if (!container) return;
@@ -742,6 +725,22 @@ export default function QuantumCanvas3D(props: QuantumCanvas3DProps) {
       const h = renderer.domElement.clientHeight;
       placeLabels(nodeLabelsRef.current, w, h);
       placeLabels(linkLabelsRef.current, w, h);
+
+      const overlayEl = selectedOverlayRef.current;
+      if (overlayEl) {
+        const selId = latestRef.current.selectedNodeId;
+        const spot = selId ? spotsRef.current.get(selId) : undefined;
+        if (spot && !spot.groupId) {
+          tmpVec.set(spot.x, 0.88, spot.z);
+          tmpVec.project(camera);
+          const sx = (tmpVec.x * 0.5 + 0.5) * w;
+          const sy = (-tmpVec.y * 0.5 + 0.5) * h;
+          overlayEl.style.display = "block";
+          overlayEl.style.transform = `translate(${sx}px, ${sy - 28}px) translate(-50%, -100%)`;
+        } else {
+          overlayEl.style.display = "none";
+        }
+      }
     };
     placeAllLabelsRef.current = placeAllLabels;
 
@@ -768,12 +767,6 @@ export default function QuantumCanvas3D(props: QuantumCanvas3DProps) {
 
     const animate = (now: number) => {
       animFrameId = requestAnimationFrame(animate);
-      const dt = Math.min((now - prevTime) / 1000, 0.05);
-      prevTime = now;
-
-      for (const core of nodeCoresRef.current) {
-        core.rotation.y += dt * 0.85;
-      }
 
       const { sim: curSim, stepStartedAt, stepDurationMs, activeLayer: highlight } = latestRef.current;
       const elapsed = THREE.MathUtils.clamp((now - stepStartedAt) / Math.max(1, stepDurationMs), 0, 1);
@@ -829,15 +822,27 @@ export default function QuantumCanvas3D(props: QuantumCanvas3DProps) {
       domEl.removeEventListener("contextmenu", handleContextMenu);
       domEl.removeEventListener("dragover", handleDragOver);
       domEl.removeEventListener("drop", handleDrop);
+      window.removeEventListener("blur", handleWindowBlur);
       clearGroup(flightsGroup, false);
       for (const shared of [orbGeo, haloGeo, bitGeo, blueMat, haloMat, inkMat, mutedMat]) shared.dispose();
       disposeObject3D(scene);
       renderer.dispose();
+      rendererDomRef.current = null;
       if (domEl.parentNode === container) {
         container.removeChild(domEl);
       }
     };
   }, []);
+
+  useEffect(() => {
+    const domEl = rendererDomRef.current;
+    if (!domEl || isPanningRef.current) return;
+    if (toolMode === "pan") {
+      domEl.style.cursor = "grab";
+    } else {
+      domEl.style.cursor = "default";
+    }
+  }, [toolMode]);
 
   useEffect(() => {
     if (resetCameraNonce === 0) return;
@@ -887,7 +892,7 @@ export default function QuantumCanvas3D(props: QuantumCanvas3DProps) {
     [sim.pairs, activeLayer]
   );
 
-  // Sync 3D Nodes & Labels (clean white architectural hardware + saturated blue accents)
+  // Sync 3D Nodes & Labels
   useEffect(() => {
     const nodesGroup = nodesGroupRef.current;
     const labelsLayer = nodeLabelLayerRef.current;
@@ -897,7 +902,6 @@ export default function QuantumCanvas3D(props: QuantumCanvas3DProps) {
 
     spotsRef.current = computeSpots(curSim);
     clearGroup(nodesGroup);
-    nodeCoresRef.current = [];
     labelsLayer.innerHTML = "";
     nodeLabelsRef.current.clear();
 
@@ -982,85 +986,27 @@ export default function QuantumCanvas3D(props: QuantumCanvas3DProps) {
         group.add(frame);
       }
 
-      // Clean white matte base chassis with crisp charcoal edge outline
-      const baseSize = node.role === "router" ? 1.34 : 1.22;
-      const baseGeo = new THREE.BoxGeometry(baseSize, 0.24, baseSize);
-      const baseMat = new THREE.MeshStandardMaterial({
-        color: "#ffffff",
-        roughness: 0.75,
-        metalness: 0.05,
+      const slotIndicators: SlotIndicator[] = node.slots.map((slot) => ({
+        occupied: !isSlotFree(slot),
+        recharging: slot.state === "recharging",
+        awaitingAck: slot.state === "awaiting-ack",
+        dimmed: highlight !== null && slotLayer(slot) !== highlight,
+      }));
+      const nodeMesh = buildQuantumNodeMesh({
+        role: node.role,
+        isSelected,
+        isFull,
+        memoryCapacity: node.memoryCapacity,
+        occupiedCount: used,
+        slotIndicators,
+        showMemoryIndicators: true,
       });
-      const base = new THREE.Mesh(baseGeo, baseMat);
-      base.position.y = 0.12;
-      base.castShadow = true;
-      base.receiveShadow = true;
-      group.add(base);
-      addCrispEdges(
-        group,
-        base,
-        isSelected ? WATER_TANK_BLUE : "#334155",
-        isSelected ? 1 : 0.75
-      );
-
-      // Upper light-neutral deck plate
-      const deckGeo = new THREE.CylinderGeometry(0.54, 0.6, 0.09, 8);
-      const deckMat = new THREE.MeshStandardMaterial({
-        color: "#f8fafc",
-        roughness: 0.65,
-        metalness: 0.05,
-      });
-      const deck = new THREE.Mesh(deckGeo, deckMat);
-      deck.position.y = 0.285;
-      deck.castShadow = true;
-      group.add(deck);
-      addCrispEdges(group, deck, "#64748b", 0.55);
-
-      // Central quantum core in saturated water-tank blue (or amber when full); a forma indica o tipo do nó
-      const core = buildCore(node.role, isFull ? "#b45309" : WATER_TANK_BLUE);
-      core.position.y = 0.64;
-      group.add(core);
-      nodeCoresRef.current.push(core);
-
-      // Memory slot indicators around the deck
-      const cap = node.memoryCapacity;
-      const slotRadius = 0.42;
-      const socketGeo = new THREE.CylinderGeometry(0.058, 0.064, 0.06, 8);
-      const occupiedGeo = new THREE.CylinderGeometry(0.045, 0.045, 0.2, 8);
-
-      for (let i = 0; i < cap; i++) {
-        const angle = (i / cap) * Math.PI * 2 - Math.PI / 4;
-        const sx = Math.cos(angle) * slotRadius;
-        const sz = Math.sin(angle) * slotRadius;
-        const slot = node.slots[i];
-
-        const socketMat = new THREE.MeshStandardMaterial({
-          color: slot.state === "recharging" ? "#94a3b8" : "#e2e8f0",
-          roughness: 0.7,
-        });
-        const socket = new THREE.Mesh(socketGeo, socketMat);
-        socket.position.set(sx, 0.36, sz);
-        group.add(socket);
-
-        if (!isSlotFree(slot)) {
-          const dimmed = highlight !== null && slotLayer(slot) !== highlight;
-          const waiting = slot.state === "awaiting-ack";
-          const crystalMat = new THREE.MeshStandardMaterial({
-            color: dimmed ? MUTED : WATER_TANK_BLUE,
-            roughness: 0.25,
-            metalness: 0.08,
-            transparent: waiting,
-            opacity: waiting ? 0.4 : 1,
-          });
-          const crystal = new THREE.Mesh(occupiedGeo, crystalMat);
-          crystal.position.set(sx, 0.48, sz);
-          crystal.castShadow = true;
-          group.add(crystal);
-        }
-      }
+      group.add(nodeMesh);
 
       nodesGroup.add(group);
 
       // Clean high-contrast WCAG white badge above node
+      const cap = node.memoryCapacity;
       const badgeStyle = isSelected
         ? "border-[#005CE6] bg-white text-[#005CE6] shadow-sm"
         : isFull
@@ -1070,7 +1016,7 @@ export default function QuantumCanvas3D(props: QuantumCanvas3DProps) {
       addLabel(
         node.id,
         spot.x,
-        1.38,
+        0.88,
         spot.z,
         [node.name, tag ? `${tag} ${used}/${cap}` : `${used}/${cap}`],
         badgeStyle
@@ -1079,7 +1025,7 @@ export default function QuantumCanvas3D(props: QuantumCanvas3DProps) {
     placeAllLabelsRef.current();
   }, [nodesSignature]);
 
-  // Sync 3D Links (clean crisp lines in saturated blue)
+  // Sync 3D Links
   useEffect(() => {
     const linksGroup = linksGroupRef.current;
     const labelsLayer = linkLabelLayerRef.current;
@@ -1221,6 +1167,12 @@ export default function QuantumCanvas3D(props: QuantumCanvas3DProps) {
       >
         <div ref={linkLabelLayerRef} />
         <div ref={nodeLabelLayerRef} />
+      </div>
+      <div
+        ref={selectedOverlayRef}
+        className="pointer-events-none absolute top-0 left-0 z-10 hidden"
+      >
+        {selectedNodeOverlay}
       </div>
     </div>
   );
