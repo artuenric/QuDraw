@@ -48,7 +48,7 @@ export default function Toolbar({
         type="button"
         onClick={() => onSelectMode("pan")}
         aria-pressed={panActive}
-        title="Navegar câmera (2 ou segurar Espaço)"
+        title="Navegar câmera (2 ou H)"
         className={`flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition-colors ${
           panActive
             ? "border-[#005CE6] bg-[#005CE6] text-white"

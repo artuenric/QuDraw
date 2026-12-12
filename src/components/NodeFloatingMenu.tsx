@@ -10,6 +10,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { usedSlots } from "@/lib/sim-state";
 import type { QuantumNode } from "@/types/quantum";
 
 interface NodeFloatingMenuProps {
@@ -37,7 +38,7 @@ export default function NodeFloatingMenu({
   const canIncX = canMoveTo(node.gridX + 1, node.gridY);
   const canDecY = canMoveTo(node.gridX, node.gridY - 1);
   const canIncY = canMoveTo(node.gridX, node.gridY + 1);
-  const hasQubits = node.storedQubits.length > 0;
+  const hasQubits = usedSlots(node) > 0;
 
   return (
     <div

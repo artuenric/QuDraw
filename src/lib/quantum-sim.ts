@@ -1,13 +1,8 @@
-import type {
-  QubitBasisState,
-  QuantumLink,
-  QuantumNode,
-  SimulationEvent,
-} from "@/types/quantum";
+import { createEmptyState, logEvent, makeNode, makeQubit, nextId } from "@/lib/sim-state";
+import type { QubitBasisState, QuantumLink, SimState } from "@/types/quantum";
 
 export const CELL_SIZE = 2.0;
-export const MIN_MEMORY_CAPACITY = 1;
-export const MAX_MEMORY_CAPACITY = 12;
+export { MAX_MEMORY_CAPACITY, MIN_MEMORY_CAPACITY } from "@/lib/sim-rules";
 
 let idCounter = 1;
 
@@ -74,79 +69,39 @@ export function worldToGrid(worldX: number, worldZ: number): [number, number] {
   return [Math.floor(worldX / CELL_SIZE), Math.floor(worldZ / CELL_SIZE)];
 }
 
-export function createInitialTopology(): {
-  nodes: QuantumNode[];
-  links: QuantumLink[];
-  events: SimulationEvent[];
-} {
-  const now = Date.now();
-  const nodeA: QuantumNode = {
-    id: "node-a",
-    name: "Node A",
-    gridX: -2,
-    gridY: 0,
-    memoryCapacity: 4,
-    storedQubits: [
-      {
-        id: "q-init-1",
-        initialState: "superposition",
-        collapsedBit: 1,
-        receivedAt: now,
-        fromNodeName: "Fonte Local",
-      },
-    ],
+/** Exemplo inicial: três nós (A, B e C) e dois enlaces, com alguns fótons já guardados. */
+export function createInitialTopology(): SimState {
+  const s = createEmptyState();
+  const nodeA = makeNode(s, "Node A", -2, 0, "end", 4);
+  const nodeB = makeNode(s, "Node B", 1, 0, "end", 3);
+  const nodeC = makeNode(s, "Node C", 1, -3, "end", 2);
+
+  const store = (
+    node: typeof nodeA,
+    slot: number,
+    initialState: QubitBasisState,
+    fromNodeName: string
+  ) => {
+    node.slots[slot].state = "delivered";
+    node.slots[slot].qubit = makeQubit(s, { initialState, origin: "photon", fromNodeName });
   };
+  store(nodeA, 0, "superposition", "Fonte Local");
+  store(nodeC, 0, "0", "Node B");
+  store(nodeC, 1, "1", "Node B");
 
-  const nodeB: QuantumNode = {
-    id: "node-b",
-    name: "Node B",
-    gridX: 1,
-    gridY: 0,
-    memoryCapacity: 3,
-    storedQubits: [],
-  };
-
-  const nodeC: QuantumNode = {
-    id: "node-c",
-    name: "Node C",
-    gridX: 1,
-    gridY: -3,
-    memoryCapacity: 2,
-    storedQubits: [
-      {
-        id: "q-init-2",
-        initialState: "0",
-        collapsedBit: 0,
-        receivedAt: now,
-        fromNodeName: "Node B",
-      },
-      {
-        id: "q-init-3",
-        initialState: "1",
-        collapsedBit: 1,
-        receivedAt: now,
-        fromNodeName: "Node B",
-      },
-    ],
-  };
-
-  const links: QuantumLink[] = [
-    { id: "link-ab", sourceId: nodeA.id, targetId: nodeB.id },
-    { id: "link-bc", sourceId: nodeB.id, targetId: nodeC.id },
-  ];
-
-  const events: SimulationEvent[] = [
-    {
-      id: "evt-init",
-      timeLabel: formatTimeLabel(new Date(now)),
-      kind: "info",
-      message: "Topologia inicial: Node A (1/4), Node B (0/3), Node C (2/2).",
-    },
-  ];
-
-  return {
-    nodes: [nodeA, nodeB, nodeC],
-    links,
-    events,
-  };
+  for (const [a, b] of [
+    [nodeA, nodeB],
+    [nodeB, nodeC],
+  ]) {
+    s.links.push({
+      id: nextId(s, "link"),
+      sourceId: a.id,
+      targetId: b.id,
+      kind: "direct",
+      quality: "good",
+      eavesdropper: false,
+    });
+  }
+  logEvent(s, "info", "Topologia inicial: Node A (1/4), Node B (0/3), Node C (2/2).");
+  return s;
 }

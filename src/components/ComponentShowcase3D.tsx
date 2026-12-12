@@ -42,7 +42,9 @@ export default function ComponentShowcase3D({
   const [previewState, setPreviewState] = useState<PreviewState>("default");
   const [autoRotate, setAutoRotate] = useState(true);
   const autoRotateRef = useRef(autoRotate);
-  autoRotateRef.current = autoRotate;
+  useEffect(() => {
+    autoRotateRef.current = autoRotate;
+  }, [autoRotate]);
 
   useEffect(() => {
     const container = containerRef.current;
