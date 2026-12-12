@@ -7,11 +7,11 @@ Leia antes:
 - `/docs/projeto/estado-atual.md`: de onde partimos.
 - `/docs/simulacao/camadas-e-protocolos.md`: o que cada camada faz.
 - `/docs/simulacao/componentes-e-arquiteturas.md`: as peças e as arquiteturas.
-- `/docs/projeto/cenarios.md`: as 17 redes que definem quando cada fase está pronta.
+- `/docs/projeto/cenarios.md`: as 20 redes que definem quando cada fase está pronta.
 
-## Situação em 10/12/2026
+## Situação em 11/12/2026
 
-As fases 0 a 6 estão implementadas. O que cada parte do simulador faz hoje está em `/docs/projeto/estado-atual.md`.
+As fases 0 a 7 estão implementadas. O que cada parte do simulador faz hoje está em `/docs/projeto/estado-atual.md`.
 
 | Fase | Código | Como foi conferido |
 | :--- | :---: | :--- |
@@ -22,6 +22,7 @@ As fases 0 a 6 estão implementadas. O que cada parte do simulador faz hoje est�
 | 4. Rede | Feito | Cenários 13 e 14, em teste automático e no navegador. Falta medir uma rede de 20 nós em um notebook comum |
 | 5. Internet quântica | Feito | Cenários 15 e 16, em teste automático e no navegador |
 | 6. Arquiteturas | Feito | Cenário 17, em teste automático e no navegador. Falta o teste com um aluno sem experiência |
+| 7. Redes configuráveis | Feito | Cenários 18 a 20, em teste automático e no navegador, mais uma varredura de 180 combinações de parâmetros sem nenhuma rede travada |
 
 "No navegador" quer dizer o fluxo do cenário feito pela interface em um Chrome sem tela, com placa de vídeo emulada. O que continua aberto está em "O que falta", no fim deste arquivo.
 
@@ -48,6 +49,7 @@ Cada fase acende uma camada. O aluno sobe a pilha, do pulso de luz até uma inte
 | 4. Rede | Roteamento e divisão de recursos | Montar redes com vários caminhos e pedidos | 13 e 14 | nova | M |
 | 5. Internet quântica | Recursão | Ligar redes entre si | 15 e 16 | nova | G |
 | 6. Arquiteturas | Comparação | Rodar a mesma rede de formas diferentes | 17 | nova | M |
+| 7. Redes configuráveis | APP, com duas aplicações novas | Rodar uma rede pronta mudando só os parâmetros | 18 a 20 | nova | M |
 
 Tamanho é relativo: M é médio, G é grande. A `mouse-1` (seleção múltipla) pode entrar a qualquer momento e ajuda mais a partir da fase 4, quando as redes crescem.
 
@@ -60,6 +62,7 @@ flowchart LR
   F4 --> F5[5 Internet quântica]
   F3 --> F6[6 Arquiteturas]
   F4 --> F6
+  F3 --> F7[7 Redes configuráveis]
 ```
 
 O BB84 (cenário 10) não usa pares e só depende da fase 0. Pode ser feito em paralelo com a fase 1, por outra pessoa.
@@ -131,6 +134,17 @@ O BB84 (cenário 10) não usa pares e só depende da fase 0. Pode ser feito em p
 
 **Pronto quando:** o cenário 17 funciona e um aluno sem experiência conclui o percurso sem ajuda.
 
+### Fase 7: Redes configuráveis
+
+- Montar a rede a partir de parâmetros (número de nós, distância, qualidade do enlace e da memória), com os pedidos já feitos: `/src/lib/scenarios/experiments.ts`.
+- Mostrar os parâmetros em um formulário na aba `Cenários`, com `Executar` e `Montar`.
+- Implementar a codificação superdensa e a porta remota da computação distribuída: `/src/lib/apps/dense.ts` e `/src/lib/apps/compute.ts`.
+- Fazer o espião afetar também os pares entrelaçados, para o teste de Bell denunciá-lo.
+- Encerrar o pedido que passa 1.500 passos sem receber nenhum par, para que nenhuma combinação de parâmetros rode para sempre.
+- Escrever o tutorial de uso em `/docs/tutorial`.
+
+**Pronto quando:** os cenários 18 a 20 funcionam com os valores iniciais, e nenhuma combinação de parâmetros deixa a rede travada.
+
 ## Decisões de interface
 
 As regras de interface atuais não cobrem tudo o que é novo. Cada item foi implementado conforme a sugestão, para o simulador funcionar. Qualquer mudança em `/docs/ui/regras-ui.md` depende de aprovação; se a decisão for outra, o código muda.
@@ -145,13 +159,16 @@ As regras de interface atuais não cobrem tudo o que é novo. Cada item foi impl
 | 6 | Antes, clicar em um slot ocupado o liberava. Como o aluno escolhe ou mede um qubit? | O clique seleciona, e os botões abaixo dos slots oferecem as ações, entre elas `Liberar` |
 | 7 | Onde entra a explicação para o aluno? A `regras-ui-005` proíbe texto descritivo na interface. | Na página `/cenarios`, fora do simulador |
 | 8 | "Entrelaçamento" ou "emaranhamento"? A `mouse-5` usa o segundo; estes documentos, o primeiro. | "Entrelaçamento", na interface e nos documentos |
+| 9 | Onde o aluno muda os parâmetros de uma rede configurável? | Em um formulário na aba `Cenários`, abaixo do cenário aberto |
+| 10 | Onde aparece o que uma aplicação entregou (texto recebido, portas executadas)? | Na seção `Dados` do painel direito, logo abaixo da memória, ao lado de `Chaves` |
+| 11 | O que fazer quando a rede não cabe na vista inicial? | Ao abrir o cenário, a vista se afasta e centraliza só quando a rede não cabe |
 
 ## O que falta
 
 - Aprovar ou ajustar as decisões de interface acima e registrar as regras em `/docs/ui/regras-ui.md`.
 - Atualizar a situação das tarefas no MemoryCard (`mouse-2` a `mouse-5`).
 - `mouse-1`: seleção múltipla e edição em lote. Hoje um nó entra em uma rede pelo campo `Rede`, um de cada vez.
-- Testar o percurso dos 17 cenários com alunos.
+- Testar o percurso dos 20 cenários e o tutorial de `/docs/tutorial` com alunos.
 - Medir o desempenho com redes de 20 nós ou mais em um notebook comum.
 - Reproduzir o problema das listas diferentes na purificação (livro, p. 168).
 - Calcular o caminho só com o que cada nó conhece, em vez de usar a rede inteira.

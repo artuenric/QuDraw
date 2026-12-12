@@ -12,6 +12,7 @@ import {
   releaseSlot,
   routeDistance,
   slicePath,
+  trueFidelity,
 } from "@/lib/sim-state";
 import type { SimState, SlotRef } from "@/types/quantum";
 
@@ -49,7 +50,7 @@ export function startTeleport(
   remoteSlot.linkId = null;
   remoteSlot.qubit = {
     ...data,
-    fidelity: data.fidelity * pair.fidelity,
+    fidelity: data.fidelity * trueFidelity(s, route, pair.fidelity),
     fromNodeName: node.name,
     receivedAt: s.step,
     lockedUntilStep: arrivesAtStep,

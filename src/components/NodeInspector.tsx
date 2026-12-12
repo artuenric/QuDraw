@@ -6,7 +6,13 @@ import * as actions from "@/lib/actions";
 import { ROLE_LABEL } from "@/lib/labels";
 import type { Layer, NodeRole, QubitBasisState, QuantumNode, SimState } from "@/types/quantum";
 import ConnectionsSection from "@/components/inspector/ConnectionsSection";
-import { KeysSection, LayersSection, NetworkSection, RoutesSection } from "@/components/inspector/InfoSections";
+import {
+  DataSection,
+  KeysSection,
+  LayersSection,
+  NetworkSection,
+  RoutesSection,
+} from "@/components/inspector/InfoSections";
 import MemorySection from "@/components/inspector/MemorySection";
 import RequestSection from "@/components/inspector/RequestSection";
 import type { Apply } from "@/components/inspector/ui";
@@ -101,6 +107,9 @@ export default function NodeInspector({
       {/* Scrollable Body */}
       <div className="flex-1 space-y-5 overflow-y-auto px-4 py-4">
         <MemorySection sim={sim} node={node} emitState={emitState} apply={apply} />
+        {/* Resultados das aplicações: só aparecem quando o nó tem chave ou dados. */}
+        <KeysSection sim={sim} node={node} />
+        <DataSection sim={sim} node={node} />
         <ConnectionsSection
           sim={sim}
           node={node}
@@ -110,7 +119,6 @@ export default function NodeInspector({
         />
         <RequestSection sim={sim} node={node} apply={apply} />
         <LayersSection sim={sim} node={node} activeLayer={activeLayer} />
-        <KeysSection sim={sim} node={node} />
         <RoutesSection sim={sim} node={node} />
         <NetworkSection sim={sim} node={node} apply={apply} />
       </div>

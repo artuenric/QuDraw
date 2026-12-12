@@ -1,4 +1,6 @@
 import { onBb84Phase } from "@/lib/apps/bb84";
+import { onGateDone } from "@/lib/apps/compute";
+import { onDenseArrive } from "@/lib/apps/dense";
 import { onE91Final } from "@/lib/apps/e91";
 import { onTeleportArrive } from "@/lib/apps/teleport";
 import {
@@ -40,7 +42,7 @@ import type { SimState, Timer } from "@/types/quantum";
 
 /** Passos por segundo na velocidade 1x. */
 export const BASE_STEPS_PER_SECOND = 2;
-export const SPEED_OPTIONS = [1, 4, 16, 64] as const;
+export const SPEED_OPTIONS = [1, 4, 16, 64, 256] as const;
 /** Duração, em milissegundos, da animação de um passo avulso. */
 export const SINGLE_STEP_MS = 320;
 
@@ -76,6 +78,12 @@ function onPhotonArrive(s: SimState, timer: Extract<Timer, { type: "photon-arriv
   logEvent(s, "accepted", `${target.name} armazenou ${formatKet(timer.state)} (${usedSlots(target)}/${target.memoryCapacity})`, "PE");
 }
 
+/** Encerra o pedido quando a aplicação devolve um veredito. */
+function settle(s: SimState, requestId: string, status: "done" | "unmet" | null): void {
+  const request = getRequest(s, requestId);
+  if (status && request) finishRequest(s, request, status);
+}
+
 function fire(s: SimState, timer: Timer): void {
   switch (timer.type) {
     case "photon-arrive":
@@ -100,12 +108,12 @@ function fire(s: SimState, timer: Timer): void {
       return onBb84Phase(s, timer.requestId, timer.session);
     case "relay-arrive":
       return onRelayArrive(s, timer.requestId);
-    case "e91-final": {
-      const status = onE91Final(s, timer.requestId);
-      const request = getRequest(s, timer.requestId);
-      if (status && request) finishRequest(s, request, status);
-      return;
-    }
+    case "e91-final":
+      return settle(s, timer.requestId, onE91Final(s, timer.requestId));
+    case "dense-arrive":
+      return settle(s, timer.requestId, onDenseArrive(s, timer));
+    case "gate-done":
+      return settle(s, timer.requestId, onGateDone(s, timer.requestId, timer.fidelity));
   }
 }
 

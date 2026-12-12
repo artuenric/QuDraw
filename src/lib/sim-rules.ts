@@ -40,6 +40,10 @@ export const KEY_FIDELITY = 0.9;
 export const COMPUTE_FIDELITY = 0.98;
 /** Taxa de erro acima da qual uma chave BB84 é rejeitada. */
 export const QBER_LIMIT = 0.11;
+/** Fidelidade real de um par que passou por um enlace com espião: não há mais entrelaçamento. */
+export const SPIED_FIDELITY = 0.5;
+/** Passos sem nenhuma entrega depois dos quais um pedido é dado como não atendido. */
+export const STALL_STEPS = 1500;
 /** Pares físicos por par lógico no enlace codificado. */
 export const ENCODED_BLOCK = 4;
 /** Janela, em passos, da divisão por tempo. */

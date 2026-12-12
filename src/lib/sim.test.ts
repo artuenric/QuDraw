@@ -637,8 +637,8 @@ describe("arquiteturas", () => {
 });
 
 describe("cenários", () => {
-  it("todos os 17 cenários abrem com o desafio ainda por fazer", () => {
-    expect(SCENARIOS.map((x) => x.id)).toEqual(Array.from({ length: 17 }, (_, i) => i + 1));
+  it("todos os 20 cenários abrem com o desafio ainda por fazer", () => {
+    expect(SCENARIOS.map((x) => x.id)).toEqual(Array.from({ length: 20 }, (_, i) => i + 1));
     for (const item of SCENARIOS) {
       const s = item.build();
       expect(item.check(s), item.title).toBe(false);

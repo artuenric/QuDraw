@@ -40,7 +40,7 @@ Qualidade do enlace, com valores didáticos escolhidos para dar contraste:
 
 Qualidade da memória: um par de fidelidade 0,95 cai abaixo de 0,90 depois de 75 passos (longa), 15 passos (média) ou 3 passos (curta).
 
-Cada enlace pode ter um `Espião`, que intercepta todos os fótons do BB84.
+Cada enlace pode ter um `Espião`, que intercepta todos os fótons do BB84. Ele também estraga os pares entrelaçados cujo caminho passa pelo enlace: na hora do uso, valem 0,50.
 
 ## Pedidos
 
@@ -49,13 +49,25 @@ Na internet clássica, um pacote pede "leve isto até lá". Na quântica, a apli
 | Campo | Opções |
 | :--- | :--- |
 | Destino | Qualquer outro nó |
-| Aplicação | Pares, Teletransporte ou Chave |
+| Aplicação | Pares, Teletransporte, Chave, Codificação superdensa ou Computação distribuída |
 | Arquitetura | As que servem à aplicação escolhida |
 | Purificação | Em cada nível, Só nos enlaces, Só no fim ou Sem purificação |
 | Fidelidade mínima | De 0,50 a 0,99 |
-| Quantidade | Pares, qubits ou fótons, conforme a aplicação |
+| Quantidade | Pares, qubits, fótons ou portas, conforme a aplicação. Na codificação superdensa, o campo é a `Mensagem`, de até 16 caracteres |
 
-O pedido é o que põe a rede para trabalhar, e as estatísticas passam a ser por pedido. Ele termina como `Concluído`, `Não atendido` (a fidelidade pedida não foi alcançada, ou a chave foi rejeitada) ou `Sem caminho`.
+O pedido é o que põe a rede para trabalhar, e as estatísticas passam a ser por pedido. Ele termina como `Concluído`, `Não atendido` (a fidelidade pedida não foi alcançada, a chave foi rejeitada ou nenhum par chegou em 1.500 passos) ou `Sem caminho`.
+
+O que cada aplicação faz com um par entregue:
+
+| Aplicação | Uso do par | O que fica no nó |
+| :--- | :--- | :--- |
+| Pares | Nenhum; o par fica guardado nas pontas | O par, na memória |
+| Teletransporte | Leva 1 qubit, com 2 bits de correção | O qubit, na memória do destino |
+| Chave | É medido pelos dois lados (E91) | A chave, na seção `Chaves` |
+| Codificação superdensa | Leva 2 bits; quem envia manda a sua metade do par | O texto, na seção `Dados` |
+| Computação distribuída | Executa 1 porta remota, com 2 bits de correção em cada sentido | Um qubit de dados em cada ponta e o resultado, na seção `Dados` |
+
+As redes configuráveis (cenários 18 a 20 de `/docs/projeto/cenarios.md`) fazem esses pedidos sozinhas, a partir dos parâmetros.
 
 ## Arquiteturas de comunicação
 
@@ -140,7 +152,8 @@ Estão em `/src/types/quantum.ts`. Os principais para esta parte:
 | `Architecture` | As seis arquiteturas do pedido |
 | `PurifyPolicy` | Onde o pedido purifica: `all`, `links`, `end` ou `none` |
 | `Multiplexing` | As quatro formas de dividir recursos |
-| `NetworkRequest` | O pedido: pontas, caminho, situação, pares entregues e gastos. `parentRequestId` liga um pedido menor ao pedido entre redes que o gerou |
+| `NetworkRequest` | O pedido: pontas, caminho, situação, pares entregues e gastos. `parentRequestId` liga um pedido menor ao pedido entre redes que o gerou. `dense` e `compute` guardam o andamento da mensagem e das portas |
+| `RequestApp` | As cinco aplicações: `pairs`, `teleport`, `key`, `dense` e `compute` |
 | `NetworkGroup` | Nome da rede e se está recolhida. Cada nó aponta para a sua rede em `groupId` |
 | `KeyRecord` | Uma chave guardada em um nó, de enlace ou de ponta a ponta |
 

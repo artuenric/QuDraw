@@ -5,6 +5,7 @@ export const FILE_VERSION = 1;
 export const STORAGE_KEY = "qudraw:rede";
 export const PROGRESS_KEY = "qudraw:cenarios";
 export const CURRENT_SCENARIO_KEY = "qudraw:cenario-atual";
+export const PARAMS_KEY = "qudraw:parametros";
 
 interface SavedFile {
   format: typeof FILE_FORMAT;
@@ -58,5 +59,12 @@ export function importNetwork(text: string): { state: SimState } | { error: stri
       return { error: `Nó "${node.name}" com memória inválida.` };
     }
   }
-  return { state: structuredClone(state) };
+  const copy = structuredClone(state);
+  for (const request of copy.requests) {
+    // Arquivos salvos antes de existirem estas aplicações.
+    request.dense ??= null;
+    request.compute ??= null;
+    request.lastActivityStep ??= null;
+  }
+  return { state: copy };
 }

@@ -160,12 +160,30 @@ export function onAttemptArrive(s: SimState, attemptId: string): void {
   });
 }
 
+/**
+ * Libera os slots que ainda esperam por esta tentativa. Em um enlace direto,
+ * quem recebe libera o slot assim que o pulso se perde; se o slot já foi
+ * reaproveitado por uma tentativa mais nova, ele não é mais desta.
+ */
+export function releaseAttemptSlots(s: SimState, attempt: Attempt): void {
+  for (const end of [attempt.from, attempt.to]) {
+    const slot = getNode(s, end.nodeId)?.slots[end.slot];
+    if (!slot || slot.state !== "awaiting-ack") continue;
+    const reused = s.attempts.some(
+      (other) =>
+        other.id !== attempt.id &&
+        other.startedAtStep > attempt.startedAtStep &&
+        [other.from, other.to].some((ref) => ref.nodeId === end.nodeId && ref.slot === end.slot)
+    );
+    if (!reused) releaseSlot(s, end);
+  }
+}
+
 /** Encerra a tentativa: os dois lados passam a saber do resultado. */
 export function finishAttempt(s: SimState, attempt: Attempt): void {
   const from = getNode(s, attempt.from.nodeId);
   const to = getNode(s, attempt.to.nodeId);
   const pair = s.pairs.find((p) => p.id === attempt.pairId);
-  s.attempts = s.attempts.filter((a) => a.id !== attempt.id);
 
   if (attempt.success && pair && from && to) {
     pair.phase = "idle";
@@ -178,15 +196,14 @@ export function finishAttempt(s: SimState, attempt: Attempt): void {
         slot.deadlineStep = null;
       }
     }
+    s.attempts = s.attempts.filter((a) => a.id !== attempt.id);
     s.stats.pairs += 1;
     logEvent(s, "accepted", `ACK: par ${from.name}–${to.name}`, "AEC");
     return;
   }
 
-  for (const end of [attempt.from, attempt.to]) {
-    const slot = getNode(s, end.nodeId)?.slots[end.slot];
-    if (slot && slot.state === "awaiting-ack") releaseSlot(s, end);
-  }
+  releaseAttemptSlots(s, attempt);
+  s.attempts = s.attempts.filter((a) => a.id !== attempt.id);
   s.stats.naks += 1;
   if (from && to) logEvent(s, "rejected", `NAK: ${from.name}–${to.name}`, "AEC");
 }

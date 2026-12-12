@@ -41,7 +41,7 @@ export type Architecture =
 /** Onde a purificação acontece em um pedido. */
 export type PurifyPolicy = "none" | "links" | "end" | "all";
 
-export type RequestApp = "pairs" | "teleport" | "key";
+export type RequestApp = "pairs" | "teleport" | "key" | "dense" | "compute";
 
 export type Multiplexing = "circuit" | "tdm" | "buffer" | "statistical";
 
@@ -206,7 +206,17 @@ export type Timer =
   | { atStep: number; type: "packet-arrive"; requestId: string }
   | { atStep: number; type: "bb84-phase"; requestId: string; session: number }
   | { atStep: number; type: "relay-arrive"; requestId: string }
-  | { atStep: number; type: "e91-final"; requestId: string };
+  | { atStep: number; type: "e91-final"; requestId: string }
+  | {
+      atStep: number;
+      type: "dense-arrive";
+      requestId: string;
+      nodeId: string;
+      slot: number;
+      qubitId: string;
+      symbol: number;
+    }
+  | { atStep: number; type: "gate-done"; requestId: string; fidelity: number };
 
 export interface Bb84Session {
   linkId: string;
@@ -241,6 +251,28 @@ export interface E91State {
   finishing: boolean;
 }
 
+/** Codificação superdensa: cada par entregue leva 2 bits clássicos. */
+export interface DenseState {
+  /** Texto original, quando a mensagem veio de um texto. */
+  text: string | null;
+  /** Bits a enviar, 2 por par. */
+  sent: string;
+  /** Um item por par; vazio enquanto os 2 bits não chegaram. */
+  received: string[];
+  /** Posições que ainda esperam um par. */
+  queue: number[];
+  /** Qubits perdidos no caminho. */
+  lost: number;
+}
+
+/** Computação distribuída: cada par entregue vira uma porta entre dois processadores. */
+export interface ComputeState {
+  /** Portas iniciadas, concluídas ou não. */
+  started: number;
+  /** Fidelidade estimada do resultado: produto das fidelidades dos pares usados. */
+  fidelity: number;
+}
+
 /** Unidade em trânsito nas arquiteturas que movem um qubit (salto a salto e sem memória). */
 export interface TransitUnit {
   index: number;
@@ -267,6 +299,8 @@ export interface NetworkRequest {
   createdAtStep: number;
   startedAtStep: number | null;
   finishedAtStep: number | null;
+  /** Último passo em que o pedido recebeu um par pronto ou avançou um qubit. */
+  lastActivityStep: number | null;
   delivered: number;
   rejected: number;
   /** Pares de enlace consumidos (ou envios, na arquitetura sem memória). */
@@ -278,6 +312,8 @@ export interface NetworkRequest {
   bb84: Bb84Session[];
   relayHop: number | null;
   e91: E91State | null;
+  dense: DenseState | null;
+  compute: ComputeState | null;
   /** Nós em que a memória travou. */
   lockedNodes: string[];
   keyBits: number | null;
@@ -350,6 +386,8 @@ export interface RequestParams {
   architecture: Architecture;
   purify: PurifyPolicy;
   app: RequestApp;
+  /** Codificação superdensa: texto a enviar. Sem ele, os bits são sorteados. */
+  message?: string;
 }
 
 export interface StackEntry {

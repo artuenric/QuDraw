@@ -12,9 +12,11 @@ import type { Apply } from "@/components/inspector/ui";
 import * as actions from "@/lib/actions";
 import { createInitialTopology } from "@/lib/quantum-sim";
 import { getScenario } from "@/lib/scenarios";
+import { EXPERIMENTS, type ExperimentParams, sanitizeParams } from "@/lib/scenarios/experiments";
 import { SINGLE_STEP_MS, advance, advanceMany, tickInterval } from "@/lib/sim-clock";
 import {
   CURRENT_SCENARIO_KEY,
+  PARAMS_KEY,
   PROGRESS_KEY,
   STORAGE_KEY,
   exportNetwork,
@@ -44,6 +46,24 @@ function readProgress(): number[] {
   }
 }
 
+/** Parâmetros dos cenários configuráveis guardados no navegador. */
+function readParams(): Record<number, ExperimentParams> {
+  const result: Record<number, ExperimentParams> = {};
+  try {
+    const parsed: unknown = JSON.parse(window.localStorage.getItem(PARAMS_KEY) ?? "{}");
+    if (!parsed || typeof parsed !== "object") return result;
+    for (const [key, value] of Object.entries(parsed)) {
+      const kind = getScenario(Number(key))?.experiment;
+      if (kind && value && typeof value === "object") {
+        result[Number(key)] = sanitizeParams(kind, value as Partial<ExperimentParams>);
+      }
+    }
+  } catch {
+    // Valor inválido: ficam os parâmetros iniciais.
+  }
+  return result;
+}
+
 export default function HomePage() {
   const [sim, setSim] = useState<SimState>(createInitialTopology);
   const simRef = useRef(sim);
@@ -62,6 +82,7 @@ export default function HomePage() {
 
   const [scenarioId, setScenarioId] = useState<number | null>(null);
   const [storedProgress, setStoredProgress] = useState<number[]>([]);
+  const [experimentParams, setExperimentParams] = useState<Record<number, ExperimentParams>>({});
   const [importError, setImportError] = useState<string | null>(null);
 
   /** Toda mudança no estado da simulação passa por aqui. */
@@ -98,20 +119,46 @@ export default function HomePage() {
       setStoredProgress(completedScenarios);
       setScenarioId(target ? target.id : null);
       setImportError(null);
-      loadState(target ? target.build() : createInitialTopology(), target?.select);
+      loadState(target ? target.build(experimentParams[target.id]) : createInitialTopology(), target?.select);
     },
-    [completedScenarios, loadState]
+    [completedScenarios, experimentParams, loadState]
+  );
+
+  /** Monta um cenário configurável com os parâmetros do formulário. */
+  const handleBuildExperiment = useCallback(
+    (id: number, params: ExperimentParams, run: boolean) => {
+      const target = getScenario(id);
+      if (!target?.experiment) return;
+      const next = { ...experimentParams, [id]: params };
+      setExperimentParams(next);
+      try {
+        window.localStorage.setItem(PARAMS_KEY, JSON.stringify(next));
+      } catch {
+        // Sem armazenamento: os parâmetros valem só para esta sessão.
+      }
+      setStoredProgress(completedScenarios);
+      setScenarioId(id);
+      setImportError(null);
+      loadState(target.build(params), target.select);
+      if (run) {
+        setSpeed(EXPERIMENTS[target.experiment].speed(params));
+        setRunning(true);
+      }
+    },
+    [completedScenarios, experimentParams, loadState]
   );
 
   // Restore: a scenario from the URL, or the network saved in the browser.
   useEffect(() => {
     const timer = window.setTimeout(() => {
       setStoredProgress(readProgress());
+      const savedParams = readParams();
+      setExperimentParams(savedParams);
       const param = new URLSearchParams(window.location.search).get("cenario");
       const fromUrl = param ? getScenario(Number(param)) : undefined;
       if (fromUrl) {
         setScenarioId(fromUrl.id);
-        loadState(fromUrl.build(), fromUrl.select);
+        loadState(fromUrl.build(savedParams[fromUrl.id]), fromUrl.select);
         return;
       }
       try {
@@ -164,6 +211,9 @@ export default function HomePage() {
     const interval = Math.max(MIN_TICK_MS, ideal);
     let last = performance.now();
     let owed = 0;
+    // Uma rede configurável para sozinha quando todos os pedidos terminam.
+    const settled = scenario?.experiment ? scenario.check : null;
+    const pending = settled !== null && !settled(simRef.current);
     const timer = window.setInterval(() => {
       // Conta os passos pelo tempo real, para a velocidade valer também em máquinas lentas.
       const now = performance.now();
@@ -174,9 +224,10 @@ export default function HomePage() {
       owed -= steps;
       apply((s) => (steps === 1 ? advance(s) : advanceMany(s, steps)));
       setClock({ startedAt: now, durationMs: Math.max(interval, ideal * steps) });
+      if (pending && settled(simRef.current)) setRunning(false);
     }, interval);
     return () => window.clearInterval(timer);
-  }, [apply, running, speed]);
+  }, [apply, running, scenario, speed]);
 
   const handleSelectMode = useCallback((mode: ToolMode) => {
     setToolMode(mode);
@@ -381,9 +432,11 @@ export default function HomePage() {
             activeLayer={activeLayer}
             scenarioId={scenarioId}
             completedScenarios={completedScenarios}
+            experimentParams={experimentParams}
             importError={importError}
             onLayerChange={setActiveLayer}
             onLoadScenario={handleLoadScenario}
+            onBuildExperiment={handleBuildExperiment}
             onCancelRequest={(requestId) => apply((s) => actions.cancel(s, requestId))}
             onSettingsChange={(settings) => apply((s) => actions.setSettings(s, settings))}
             onExport={handleExport}

@@ -1,8 +1,9 @@
 "use client";
 
 import React, { useState } from "react";
-import { FoldVertical, KeyRound } from "lucide-react";
+import { Binary, Cpu, FoldVertical, KeyRound } from "lucide-react";
 import * as actions from "@/lib/actions";
+import { denseErrors, receivedBits, receivedText } from "@/lib/apps/dense";
 import { STATUS_LABEL, formatNumber, formatPercent } from "@/lib/labels";
 import { layerStack, routingTable } from "@/lib/network/routing";
 import { nodeName } from "@/lib/sim-state";
@@ -64,7 +65,7 @@ export function KeysSection({ sim, node }: InfoProps) {
                     {key.protocol.toUpperCase()} · {key.kind === "link" ? "Enlace" : "Fim a fim"} · {key.bits.length} bits
                   </span>
                 </div>
-                <p className="mt-0.5 truncate font-mono text-[10px] text-slate-700">{key.bits.slice(0, 40)}</p>
+                <p className="mt-0.5 tabular-nums truncate text-[10px] text-slate-700">{key.bits.slice(0, 40)}</p>
               </li>
             );
           })}
@@ -97,6 +98,56 @@ export function KeysSection({ sim, node }: InfoProps) {
           ))}
         </ul>
       )}
+    </Section>
+  );
+}
+
+/** Mensagens por codificação superdensa e computações de que o nó participa. */
+export function DataSection({ sim, node }: InfoProps) {
+  const requests = sim.requests.filter(
+    (request) => (request.dense !== null || request.compute !== null) && request.ends.includes(node.id)
+  );
+  if (requests.length === 0) return null;
+
+  return (
+    <Section title="Dados">
+      <ul className="space-y-1.5">
+        {requests.map((request) => {
+          const sender = request.ends[0] === node.id;
+          const other = sender ? request.ends[1] : request.ends[0];
+          const dense = request.dense;
+          const Icon = dense ? Binary : Cpu;
+          const text = dense && dense.text !== null ? (sender ? dense.text : receivedText(dense)) : null;
+          const bits = dense ? (sender ? dense.sent : receivedBits(dense)) : "";
+          const errors = dense ? denseErrors(dense) : 0;
+          return (
+            <li key={request.id} className="rounded-xl border border-slate-200 bg-white px-3 py-2">
+              <div className="flex items-center gap-1.5">
+                <Icon className="h-3.5 w-3.5 shrink-0 text-[#005CE6]" />
+                <span className="truncate text-xs font-semibold text-slate-900">
+                  {request.label} · {dense ? (sender ? "para" : "de") : "com"} {nodeName(sim, other)}
+                </span>
+                <span className="ml-auto shrink-0 text-[11px] text-slate-600">{STATUS_LABEL[request.status]}</span>
+              </div>
+              {dense ? (
+                <>
+                  {text !== null && <p className="mt-1 text-sm font-bold text-slate-900">{text || "-"}</p>}
+                  <p className="mt-0.5 tabular-nums break-all text-[10px] text-slate-700">{bits || "-"}</p>
+                  <p className="tabular-nums mt-0.5 text-[11px] text-slate-700">
+                    {sender
+                      ? `Enviado · ${dense.sent.length} bits`
+                      : `Recebido · ${bits.length}/${dense.sent.length} bits · ${errors} ${errors === 1 ? "erro" : "erros"}`}
+                  </p>
+                </>
+              ) : (
+                <p className="tabular-nums mt-0.5 text-[11px] text-slate-700">
+                  {request.delivered}/{request.pairCount} portas · F {formatNumber(request.lastFidelity)}
+                </p>
+              )}
+            </li>
+          );
+        })}
+      </ul>
     </Section>
   );
 }

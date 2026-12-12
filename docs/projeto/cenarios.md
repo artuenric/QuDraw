@@ -2,7 +2,9 @@
 
 Redes prontas para abrir no QuDraw. Cada uma ensina um processo da internet quântica. Este arquivo descreve os cenários, não cria regras.
 
-Os 17 estão implementados em `/src/lib/scenarios/index.ts`. Abrem pela aba `Cenários` do menu esquerdo ou pelo endereço `/?cenario=N`. O texto de apoio para o aluno aparece na página `/cenarios`. Cada cenário tem um desafio; quando o aluno chega ao resultado, o cenário ganha a marca de concluído.
+Os 20 estão implementados em `/src/lib/scenarios/index.ts`; as redes configuráveis (18 a 20) são montadas por `/src/lib/scenarios/experiments.ts`. Abrem pela aba `Cenários` do menu esquerdo ou pelo endereço `/?cenario=N`. O texto de apoio para o aluno aparece na página `/cenarios`. Cada cenário tem um desafio; quando o aluno chega ao resultado, o cenário ganha a marca de concluído.
+
+O roteiro de uso, com os cliques de cada cenário, está em `/docs/tutorial/cenarios-passo-a-passo.md`.
 
 Os cenários também servem de critério de conclusão: uma função está pronta quando o cenário que depende dela funciona como descrito aqui. Para camadas e regras didáticas, veja `/docs/simulacao/camadas-e-protocolos.md`; para as peças, `/docs/simulacao/componentes-e-arquiteturas.md`.
 
@@ -29,6 +31,9 @@ Os cenários também servem de critério de conclusão: uma função está pront
 | 15 | Três redes, um pedido | Internet | 5 |
 | 16 | Uma rede dentro de um nó | Internet | 5 |
 | 17 | Mesma rede, outra arquitetura | Todas | 6 |
+| 18 | Rede de chaves | APP | 7 |
+| 19 | Rede de dados | APP | 7 |
+| 20 | Computação distribuída | APP | 7 |
 
 ## Enlace
 
@@ -85,7 +90,7 @@ Os cenários também servem de critério de conclusão: uma função está pront
 ### 7. Salto de rã
 
 - **Rede:** a do cenário 6, com um par A–C, dois pares C–D e um par D–E. B já trocou.
-- **O aluno:** em C e em D, seleciona dois slots e clica em `Trocar`, escolhendo qual par C–D cada um usa.
+- **O aluno:** em C e em D, seleciona dois slots e clica em `Trocar`, escolhendo qual par C–D cada um usa. Depois da troca em C, o slot de D que guarda o par usado passa a mostrar `↔ A`.
 - **O que aparece:** com a mesma escolha, surge A–E. Com escolhas diferentes, surgem A–D e C–E, e o pedido não é atendido.
 - **O que se aprende:** os nós precisam combinar antes de agir, e isso exige um protocolo.
 - **Pronto quando:** as duas escolhas levam aos dois resultados, e um pedido (modo automático) nunca cai no segundo.
@@ -130,7 +135,7 @@ O livro dá outro número para esse caso (metade dos bits, na p. 100). O valor c
 
 - **Rede:** três duplas a 2 células, com qualidade Boa, Média e Ruim.
 - **O aluno:** em cada dupla, pede uma chave por `Purificar e trocar`, sem purificação, com fidelidade mínima 0,50 e 400 pares, e olha o valor S do teste de Bell. A velocidade 64x ajuda.
-- **O que aparece:** S perto de 2,64, 2,26 e 1,70. Acima de 2, o par é comprovadamente quântico; abaixo, a chave é recusada.
+- **O que aparece:** S em torno de 2,64, 2,26 e 1,70. Como é uma amostra de 400 pares, o valor oscila cerca de 0,2 para mais ou para menos, e a dupla de qualidade Média às vezes fica abaixo de 2 (11 de 60 sementes). Com 2.000 pares, a oscilação cai para 0,1. Acima de 2, o par é comprovadamente quântico; abaixo, a chave é recusada.
 - **O que se aprende:** o próprio par prova que é seguro.
 - **Pronto quando:** os três valores de S conferem, com a margem esperada de um sorteio.
 
@@ -149,7 +154,7 @@ O livro dá outro número para esse caso (metade dos bits, na p. 100). O valor c
 ### 14. O gargalo
 
 - **Rede:** A e B ligados a R1; C e D ligados a R2; um único enlace entre R1 e R2. Pedidos de A para C e de B para D ao mesmo tempo.
-- **O aluno:** pede 3 pares de A para C e 3 de B para D no mesmo passo, e repete trocando a `Divisão` na aba `Pedidos`: circuito, por tempo, memória dividida e estatística.
+- **O aluno:** pede 3 pares de A para C e 3 de B para D no mesmo passo, e repete trocando a `Divisão` na aba `Pedidos`: circuito, por tempo, memória dividida e estatística. Entre uma rodada e outra, usa `Esvaziar` nas quatro pontas, porque os pares entregues continuam na memória.
 - **O que aparece:** pares entregues por pedido e os passos em que cada um começa e termina, em cada forma.
 - **O que se aprende:** a forma de dividir muda o resultado, mesmo sem mexer na rede.
 - **Pronto quando:** em circuito, o segundo pedido só começa depois do primeiro; nas outras três, ambos avançam juntos.
@@ -183,3 +188,40 @@ O livro dá outro número para esse caso (metade dos bits, na p. 100). O valor c
 - **O que aparece:** uma lista com oito estratégias, cada uma com fidelidade, passos, pares gastos e a pilha de camadas que usa.
 - **O que se aprende:** não existe a melhor arquitetura; cada uma exige um tipo de equipamento.
 - **Pronto quando:** os valores iniciais são os da tabela em `/docs/simulacao/componentes-e-arquiteturas.md`, e há pelo menos um ajuste em que outra arquitetura vence.
+
+## Redes configuráveis
+
+Diferem dos anteriores em dois pontos: a rede é montada a partir de parâmetros, e os pedidos já saem feitos. O aluno preenche o formulário que aparece abaixo do nome do cenário, na aba `Cenários`, e clica em `Executar`. O relógio começa na velocidade indicada e para sozinho quando todos os pedidos terminam. `Montar` monta a rede sem ligar o relógio. Os parâmetros ficam guardados no navegador, e `Reiniciar` os mantém.
+
+A rede é sempre uma linha. Parâmetros comuns: `Nós` (2 a 8), `Distância` entre vizinhos (1 a 5 células), `Enlace` (Boa, Média, Ruim), `Memória` (Longa, Média, Curta), `Falhas` e `Envelhecimento`. Os dois últimos começam desligados. O desafio dos três é o mesmo: levar todos os pedidos até o fim, atendidos ou não.
+
+Os valores abaixo são os da semente inicial, com 4 nós a 2 células, salvo indicação.
+
+### 18. Rede de chaves
+
+- **Rede:** Alice e Bob nas pontas. Com o protocolo E91, os nós do meio são repetidores (R1, R2...); com o BB84, são nós confiáveis (C1, C2...).
+- **Parâmetros próprios:** `Protocolo`, `Rodadas` (200 a 2.000; inicial 400) e `Espião`, que fica no enlace do meio.
+- **Pedido:** uma chave entre Alice e Bob. No E91, por `Purificar e trocar`, com purificação em cada nível e fidelidade mínima 0,90. No BB84, por `Relé confiável`.
+- **O que aparece:** no E91, chave de 97 bits com S 2,67, no passo 2.408, com 2.000 pares gastos; os repetidores não têm chave. No BB84, chave de 100 bits no passo 16; cada nó confiável guarda a chave de ponta a ponta.
+- **Com espião:** o E91 mede S 1,02 e o BB84 mede 27,7% de erro no enlace espionado. Nos dois casos a chave é recusada.
+- **O que se aprende:** a mesma linha serve aos dois protocolos, mas só com repetidores os nós do meio ficam sem conhecer a chave.
+- **Pronto quando:** os valores conferem; com enlace Ruim, o pedido E91 termina como não atendido (melhor par de 0,877).
+
+### 19. Rede de dados
+
+- **Rede:** Alice e Bob nas pontas, com repetidores no meio. As pontas têm 12 slots, porque os qubits recebidos ficam na memória.
+- **Parâmetros próprios:** `Mensagem` (até 16 caracteres; inicial `OI`), `Qubits` (0 a 6; inicial 2), `Fidelidade mínima` (inicial 0,90) e `Espião`.
+- **Pedidos:** dois, atendidos um por vez (divisão em circuito). Primeiro a mensagem, por codificação superdensa; depois os qubits, por teletransporte.
+- **O que aparece:** `OI` chega sem erro no passo 56, e os 2 qubits, no passo 78. A seção `Dados` de Bob mostra o texto letra por letra. `REDE QUANTICA` (52 pares) chega como `REDi SUANTICA`, com 4 bits errados, porque os pares têm 0,939. Com fidelidade mínima 0,98, chega inteira, ao custo do dobro de pares (520 contra 260).
+- **Com espião:** os pares chegam com 0,50, e `OI` vira `OC`.
+- **O que se aprende:** um par transporta 2 bits ou 1 qubit, e o erro da mensagem acompanha a fidelidade do par.
+- **Pronto quando:** os valores conferem e, com falhas ligadas, o qubit perdido no caminho é reenviado.
+
+### 20. Computação distribuída
+
+- **Rede:** de 2 a 8 processadores (P1, P2...), todos nós finais com 8 slots. O valor inicial é 3.
+- **Parâmetros próprios:** `Portas` (1 a 32; inicial 4) e `Fidelidade mínima` (inicial 0,98, a referência do livro para computação, p. 267).
+- **Pedidos:** um por par de vizinhos. Cada processador guarda um qubit de dados por pedido, e cada porta remota consome um par.
+- **O que aparece:** com os valores iniciais, os dois pedidos terminam nos passos 16 e 26, com resultado 0,989 e 8 pares cada. Com 16 portas, o resultado cai para 0,957. Com 16 portas e fidelidade mínima 0,90, os pares de 0,95 são aceitos sem purificação, e o resultado fica em 0,440.
+- **O que se aprende:** computar exige pares muito melhores do que gerar chave, porque o erro de cada porta se acumula.
+- **Pronto quando:** os valores conferem; com enlace Média e fidelidade 0,98, o pedido não é atendido (melhor par de 0,970).

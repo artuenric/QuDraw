@@ -1,23 +1,12 @@
-import { submitRequest } from "@/lib/network/session";
+import { NetworkBuilder } from "@/lib/scenarios/builder";
 import {
-  createEmptyState,
-  isSlotFree,
-  logEvent,
-  makeNode,
-  makeQubit,
-  nextId,
-  pairConnects,
-} from "@/lib/sim-state";
-import type {
-  BellPair,
-  Layer,
-  LinkKind,
-  NodeRole,
-  Quality,
-  QuantumNode,
-  RequestParams,
-  SimState,
-} from "@/types/quantum";
+  EXPERIMENTS,
+  type ExperimentKind,
+  type ExperimentParams,
+  buildExperiment,
+} from "@/lib/scenarios/experiments";
+import { isActive, isSlotFree, pairConnects } from "@/lib/sim-state";
+import type { Layer, SimState } from "@/types/quantum";
 
 export interface ScenarioGuide {
   /** A rede montada. */
@@ -37,145 +26,14 @@ export interface Scenario {
   focus: Layer[] | "Rede" | "Internet" | "Todas";
   phase: number;
   guide: ScenarioGuide;
-  build: () => SimState;
+  /** Os cenários configuráveis aceitam parâmetros; os demais ignoram. */
+  build: (params?: ExperimentParams) => SimState;
   /** Desafio: verdadeiro quando o aluno chegou ao resultado esperado. */
   check: (s: SimState) => boolean;
   /** Nome do nó que abre selecionado. */
   select?: string;
-}
-
-interface NodeOptions {
-  role?: NodeRole;
-  capacity?: number;
-  memory?: Quality;
-  reserve?: boolean;
-  group?: string;
-}
-
-interface LinkOptions {
-  quality?: Quality;
-  kind?: LinkKind;
-  eavesdropper?: boolean;
-}
-
-/** Pequeno construtor de redes usado pelos cenários. */
-class NetworkBuilder {
-  readonly s: SimState;
-  private byName = new Map<string, QuantumNode>();
-
-  constructor(settings: Partial<SimState["settings"]> = {}) {
-    this.s = createEmptyState(settings.seed ?? 7);
-    Object.assign(this.s.settings, settings);
-  }
-
-  node(name: string, x: number, y: number, options: NodeOptions = {}): this {
-    const role = options.role ?? "end";
-    const node = makeNode(this.s, name, x, y, role, options.capacity ?? (role === "end" ? 4 : 8));
-    if (options.memory) node.memoryQuality = options.memory;
-    if (options.reserve !== undefined) node.reserveSlots = options.reserve;
-    if (options.group) {
-      let group = this.s.groups.find((g) => g.name === options.group);
-      if (!group) {
-        group = { id: nextId(this.s, "net"), name: options.group, collapsed: false };
-        this.s.groups.push(group);
-      }
-      node.groupId = group.id;
-    }
-    this.byName.set(name, node);
-    return this;
-  }
-
-  link(a: string, b: string, options: LinkOptions = {}): this {
-    this.s.links.push({
-      id: nextId(this.s, "link"),
-      sourceId: this.get(a).id,
-      targetId: this.get(b).id,
-      kind: options.kind ?? "direct",
-      quality: options.quality ?? "good",
-      eavesdropper: options.eavesdropper ?? false,
-    });
-    return this;
-  }
-
-  /** Linha de nós ligados em sequência. */
-  chain(names: string[], options: LinkOptions = {}): this {
-    for (let i = 0; i + 1 < names.length; i++) this.link(names[i], names[i + 1], options);
-    return this;
-  }
-
-  /** Par já pronto entre dois nós, guardado no primeiro slot livre de cada um. */
-  pair(a: string, b: string, fidelity: number, level = 0, delivered = false): this {
-    const ends = [this.get(a), this.get(b)].map((node) => {
-      const slot = node.slots.findIndex((x) => x.state === "ready");
-      return { nodeId: node.id, slot };
-    });
-    const pair: BellPair = {
-      id: nextId(this.s, "pair"),
-      ends: [ends[0], ends[1]],
-      level,
-      fidelity,
-      createdAtStep: 0,
-      requestId: null,
-      basePairs: Math.pow(2, level),
-      rounds: 0,
-      phase: delivered ? "delivered" : "idle",
-      knownAtStep: [0, 0],
-      waitingSinceStep: 0,
-      markFidelity: null,
-      encoded: false,
-    };
-    this.s.pairs.push(pair);
-    for (const end of pair.ends) {
-      const slot = this.s.nodes.find((n) => n.id === end.nodeId)?.slots[end.slot];
-      if (slot) {
-        slot.state = delivered ? "delivered" : "entangled";
-        slot.pairId = pair.id;
-      }
-    }
-    return this;
-  }
-
-  qubit(name: string): this {
-    const node = this.get(name);
-    const slot = node.slots.find((x) => x.state === "ready");
-    if (slot) {
-      slot.state = "delivered";
-      slot.qubit = makeQubit(this.s, { initialState: "superposition", origin: "data", fromNodeName: name });
-    }
-    return this;
-  }
-
-  request(from: string, to: string, params: Partial<RequestParams> = {}): this {
-    submitRequest(this.s, {
-      from: this.get(from).id,
-      to: this.get(to).id,
-      minFidelity: 0.9,
-      pairCount: 1,
-      architecture: "purify-and-swap",
-      purify: "all",
-      app: "pairs",
-      ...params,
-    });
-    return this;
-  }
-
-  collapse(group: string): this {
-    const found = this.s.groups.find((g) => g.name === group);
-    if (found) found.collapsed = true;
-    return this;
-  }
-
-  get(name: string): QuantumNode {
-    const node = this.byName.get(name);
-    if (!node) throw new Error(`Nó ${name} não existe no cenário`);
-    return node;
-  }
-
-  done(title: string): SimState {
-    this.s.events = [];
-    logEvent(this.s, "info", title);
-    return this.s;
-  }
+  /** Rede montada a partir de parâmetros. */
+  experiment?: ExperimentKind;
 }
 
 const byName = (s: SimState, name: string) => s.nodes.find((n) => n.name === name);
@@ -185,6 +43,12 @@ const hasPair = (s: SimState, a: string, b: string) => {
   const x = byName(s, a);
   const y = byName(s, b);
   return Boolean(x && y && s.pairs.some((p) => p.phase !== "pending" && pairConnects(p, x.id, y.id)));
+};
+
+/** Rede configurável: todos os pedidos chegaram ao fim, atendidos ou não. */
+const settled = (s: SimState) => {
+  const top = s.requests.filter((r) => r.parentRequestId === null);
+  return top.length > 0 && top.every((r) => !isActive(r));
 };
 
 /** A linha de cinco nós usada no exemplo completo e em outros cenários. */
@@ -356,7 +220,7 @@ export const SCENARIOS: Scenario[] = [
     phase: 2,
     guide: {
       network: "A linha de cinco nós, com um par A–C, dois pares C–D e um par D–E. B já fez a troca dele.",
-      task: "Em C, selecione o par com A e um dos pares com D, e clique em Trocar. Em D, selecione um par com C e o par com E, e clique em Trocar.",
+      task: "Em C, selecione o par com A e um dos pares com D, e clique em Trocar. Em D, o par que C usou passa a mostrar A: selecione esse slot e o par com E, e clique em Trocar. Depois reinicie e, em D, escolha o outro par, que ainda mostra C.",
       shows: "Se C e D usam o mesmo par C–D, surge A–E. Se usam pares diferentes, surgem A–D e C–E, e A não fica ligado a E.",
       lesson: "Os nós precisam combinar antes de agir, e isso exige um protocolo.",
     },
@@ -485,7 +349,7 @@ export const SCENARIOS: Scenario[] = [
     guide: {
       network: "Três duplas a 2 células, com qualidade Boa, Média e Ruim.",
       task: "Em cada dupla, peça uma chave por Purificar e trocar, sem purificação, com fidelidade mínima 0,50 e 400 pares. Use a velocidade 64x.",
-      shows: "O valor S do teste de Bell fica perto de 2,64, 2,26 e 1,70. Acima de 2, o par é comprovadamente quântico; abaixo, a chave é recusada.",
+      shows: "O valor S do teste de Bell fica em torno de 2,64, 2,26 e 1,70, com uma oscilação de cerca de 0,2, porque é uma amostra de 400 pares. Acima de 2, o par é comprovadamente quântico; abaixo, a chave é recusada.",
       lesson: "O próprio par prova que é seguro.",
     },
     build: () =>
@@ -544,7 +408,7 @@ export const SCENARIOS: Scenario[] = [
     phase: 4,
     guide: {
       network: "A e B ligados a R1; C e D ligados a R2; um único enlace entre R1 e R2.",
-      task: "Peça 3 pares de A para C e 3 de B para D no mesmo passo. Repita mudando a Divisão no menu esquerdo: Circuito, Por tempo, Memória dividida e Estatística.",
+      task: "Peça 3 pares de A para C e 3 de B para D no mesmo passo. Repita mudando a Divisão no menu esquerdo: Circuito, Por tempo, Memória dividida e Estatística. Antes de cada repetição, use Esvaziar em A, B, C e D.",
       shows: "Pares entregues por pedido e o passo em que cada um termina, em cada forma de dividir.",
       lesson: "A forma de dividir muda o resultado, mesmo sem mexer na rede.",
     },
@@ -613,10 +477,66 @@ export const SCENARIOS: Scenario[] = [
     check: (s) => s.stats.comparisons >= 2,
     select: "A",
   },
+  {
+    id: 18,
+    title: "Rede de chaves",
+    section: "Redes configuráveis",
+    focus: ["APP"],
+    phase: 7,
+    experiment: "qkd",
+    guide: {
+      network: "Alice e Bob nas pontas de uma linha de 2 a 8 nós. Com o protocolo E91, os nós do meio são repetidores; com o BB84, são nós confiáveis.",
+      task: "Na aba Cenários, escolha o número de nós, a distância, a qualidade e o protocolo, e clique em Executar. Repita com o Espião ligado e, depois, com o outro protocolo.",
+      shows: "Com os valores iniciais (4 nós, E91, 400 rodadas), sai uma chave de cerca de 100 bits, com S perto de 2,7. Com espião, o E91 mede S abaixo de 2 e o BB84 mede cerca de 25% de erro no enlace espionado; nos dois casos a chave é recusada. No BB84, cada nó do meio guarda a chave inteira.",
+      lesson: "A mesma linha serve aos dois protocolos, mas só com repetidores os nós do meio ficam sem conhecer a chave.",
+    },
+    build: (params) => buildExperiment("qkd", params),
+    check: settled,
+    select: "Alice",
+  },
+  {
+    id: 19,
+    title: "Rede de dados",
+    section: "Redes configuráveis",
+    focus: ["APP"],
+    phase: 7,
+    experiment: "data",
+    guide: {
+      network: "Alice e Bob nas pontas de uma linha de 2 a 8 nós, com repetidores no meio.",
+      task: "Escolha a mensagem e o número de qubits e clique em Executar. Abra o painel de Bob para ler o que chega. Repita com uma mensagem maior, com mais ou menos nós e com o Espião.",
+      shows: "Primeiro vai a mensagem: cada par entregue leva 2 bits por codificação superdensa, e o texto aparece letra por letra no painel de Bob. Depois vão os qubits, por teletransporte. Com pares de fidelidade 0,94, cerca de 1 em cada 16 pares é lido errado e algumas letras chegam trocadas; com espião, metade dos pares é lida errada.",
+      lesson: "Um par transporta 2 bits ou 1 qubit, e o erro da mensagem acompanha a fidelidade do par.",
+    },
+    build: (params) => buildExperiment("data", params),
+    check: settled,
+    select: "Bob",
+  },
+  {
+    id: 20,
+    title: "Computação distribuída",
+    section: "Redes configuráveis",
+    focus: ["APP"],
+    phase: 7,
+    experiment: "compute",
+    guide: {
+      network: "De 2 a 8 processadores em linha (P1, P2...). Cada um guarda um qubit de dados para cada vizinho com quem vai operar.",
+      task: "Escolha o número de processadores e de portas e clique em Executar. Depois peça 16 portas, baixe a fidelidade mínima para 0,90 e compare a fidelidade do resultado.",
+      shows: "Cada porta remota consome um par e termina quando as correções chegam aos dois lados. Com fidelidade mínima 0,98, 16 portas deixam o resultado em 0,96. Com 0,90, os pares de 0,95 são aceitos sem purificação e o resultado cai para 0,44. Com enlaces de qualidade Média, o pedido de 0,98 não é atendido.",
+      lesson: "Computar exige pares muito melhores do que gerar chave, porque o erro de cada porta se acumula.",
+    },
+    build: (params) => buildExperiment("compute", params),
+    check: settled,
+    select: "P1",
+  },
 ];
 
 export function getScenario(id: number): Scenario | undefined {
   return SCENARIOS.find((scenario) => scenario.id === id);
+}
+
+/** Parâmetros iniciais de um cenário configurável. */
+export function defaultParams(scenario: Scenario): ExperimentParams | null {
+  return scenario.experiment ? { ...EXPERIMENTS[scenario.experiment].defaults } : null;
 }
 
 /** Slots em uso em toda a rede; útil para os testes dos cenários. */

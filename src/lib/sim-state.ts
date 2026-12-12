@@ -1,4 +1,4 @@
-import { MAX_MEMORY_CAPACITY, MIN_MEMORY_CAPACITY } from "@/lib/sim-rules";
+import { MAX_MEMORY_CAPACITY, MIN_MEMORY_CAPACITY, SPIED_FIDELITY } from "@/lib/sim-rules";
 import type {
   BellPair,
   Flight,
@@ -190,6 +190,22 @@ export function routeDistance(s: SimState, route: string[]): number {
   return Math.max(1, total);
 }
 
+/** Diz se algum enlace da rota tem um espião. */
+export function routeSpied(s: SimState, route: string[]): boolean {
+  for (let i = 0; i + 1 < route.length; i++) {
+    if (linkBetween(s, route[i], route[i + 1])?.eavesdropper) return true;
+  }
+  return false;
+}
+
+/**
+ * Fidelidade que a aplicação realmente encontra. A rede não percebe o espião:
+ * o par parece bom até ser usado.
+ */
+export function trueFidelity(s: SimState, route: string[], fidelity: number): number {
+  return routeSpied(s, route) ? Math.min(fidelity, SPIED_FIDELITY) : fidelity;
+}
+
 /** Caminho mais curto, em células, para uma mensagem clássica. */
 export function classicalRoute(s: SimState, fromId: string, toId: string): string[] {
   if (fromId === toId) return [fromId];
@@ -319,6 +335,26 @@ export function makeQubit(
     requestId: null,
     ...partial,
   };
+}
+
+/** Slot do nó com o qubit de dados de um pedido; cria o qubit se ainda não existe. */
+export function ensureDataQubit(s: SimState, requestId: string, node: QuantumNode): number {
+  const existing = node.slots.findIndex(
+    (slot) => slot.qubit?.requestId === requestId && slot.qubit.collapsedBit === null
+  );
+  if (existing >= 0) return existing;
+  const free = findReadySlot(node);
+  if (free < 0) return -1;
+  const slot = node.slots[free];
+  slot.state = "delivered";
+  slot.requestId = requestId;
+  slot.qubit = makeQubit(s, {
+    initialState: "superposition",
+    origin: "data",
+    fromNodeName: node.name,
+    requestId,
+  });
+  return free;
 }
 
 export function pushImpact(s: SimState, nodeId: string, outcome: "accepted" | "rejected"): void {

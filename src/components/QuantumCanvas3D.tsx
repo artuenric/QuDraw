@@ -60,6 +60,56 @@ const LINE_Y = 0.24;
 const PAIR_Y = 0.66;
 const DEFAULT_CAM_OFFSET = new THREE.Vector3(20, 20, 20);
 const DEFAULT_TARGET = new THREE.Vector3(0, 0, 0);
+const DEFAULT_ZOOM = 1.05;
+const MIN_ZOOM = 0.45;
+const MAX_ZOOM = 2.5;
+/** Parte da tela, a partir do centro, que fica livre dos painéis. */
+const SAFE_VIEW = 0.78;
+
+/**
+ * Enquadramento ao centralizar: o padrão, a não ser que a rede não caiba
+ * nele. Nesse caso, a câmera se afasta e mira o centro da rede.
+ */
+function frameNetwork(
+  nodes: { gridX: number; gridY: number }[],
+  halfHeight: number,
+  aspect: number
+): { target: THREE.Vector3; zoom: number } {
+  const standard = { target: DEFAULT_TARGET.clone(), zoom: DEFAULT_ZOOM };
+  if (nodes.length === 0) return standard;
+  // Posição de cada nó na tela, na vista isométrica.
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const node of nodes) {
+    const [x, z] = gridToWorld(node.gridX, node.gridY);
+    const screenX = (x - z) / Math.SQRT2;
+    const screenY = -(x + z) / Math.sqrt(6);
+    minX = Math.min(minX, screenX);
+    maxX = Math.max(maxX, screenX);
+    minY = Math.min(minY, screenY);
+    maxY = Math.max(maxY, screenY);
+  }
+  const halfW = halfHeight * aspect * SAFE_VIEW;
+  const halfH = halfHeight * SAFE_VIEW;
+  const fits =
+    Math.max(Math.abs(minX), Math.abs(maxX)) <= halfW / DEFAULT_ZOOM &&
+    Math.max(Math.abs(minY), Math.abs(maxY)) <= halfH / DEFAULT_ZOOM;
+  if (fits) return standard;
+
+  const centerX = (minX + maxX) / 2;
+  const centerY = (minY + maxY) / 2;
+  const zoom = THREE.MathUtils.clamp(
+    Math.min(halfW / ((maxX - minX) / 2 + CELL_SIZE), halfH / ((maxY - minY) / 2 + CELL_SIZE)),
+    MIN_ZOOM,
+    DEFAULT_ZOOM
+  );
+  const snap = (value: number) => Math.round(value / CELL_SIZE) * CELL_SIZE;
+  const worldX = snap((Math.SQRT2 * centerX - Math.sqrt(6) * centerY) / 2);
+  const worldZ = snap((-Math.sqrt(6) * centerY - Math.SQRT2 * centerX) / 2);
+  return { target: new THREE.Vector3(worldX, 0, worldZ), zoom };
+}
 const GRID_SPAN = 240;
 const GRID_DIVISIONS = GRID_SPAN / CELL_SIZE; // 120 (even -> lines align on multiples of CELL_SIZE)
 
@@ -218,7 +268,7 @@ export default function QuantumCanvas3D(props: QuantumCanvas3DProps) {
 
   const cameraRef = useRef<THREE.OrthographicCamera | null>(null);
   const camTargetRef = useRef<THREE.Vector3>(DEFAULT_TARGET.clone());
-  const camZoomRef = useRef<number>(1.05);
+  const camZoomRef = useRef<number>(DEFAULT_ZOOM);
 
   const gridHelperRef = useRef<THREE.GridHelper | null>(null);
   const shadowPlaneRef = useRef<THREE.Mesh | null>(null);
@@ -609,8 +659,8 @@ export default function QuantumCanvas3D(props: QuantumCanvas3DProps) {
       const zoomStep = e.deltaY > 0 ? -0.1 : 0.1;
       camZoomRef.current = THREE.MathUtils.clamp(
         camZoomRef.current + zoomStep,
-        0.45,
-        2.5
+        MIN_ZOOM,
+        MAX_ZOOM
       );
       camera.zoom = camZoomRef.current;
       camera.updateProjectionMatrix();
@@ -795,14 +845,15 @@ export default function QuantumCanvas3D(props: QuantumCanvas3DProps) {
     const gridHelper = gridHelperRef.current;
     const shadowPlane = shadowPlaneRef.current;
     if (!camera) return;
-    camTargetRef.current.copy(DEFAULT_TARGET);
-    camZoomRef.current = 1.05;
-    camera.position.copy(DEFAULT_CAM_OFFSET);
-    camera.lookAt(DEFAULT_TARGET);
+    const frame = frameNetwork(latestRef.current.sim.nodes, camera.top, camera.right / camera.top);
+    camTargetRef.current.copy(frame.target);
+    camZoomRef.current = frame.zoom;
+    camera.position.copy(frame.target).add(DEFAULT_CAM_OFFSET);
+    camera.lookAt(frame.target);
     camera.zoom = camZoomRef.current;
     camera.updateProjectionMatrix();
-    gridHelper?.position.set(0, 0, 0);
-    shadowPlane?.position.set(0, 0.001, 0);
+    gridHelper?.position.set(frame.target.x, 0, frame.target.z);
+    shadowPlane?.position.set(frame.target.x, 0.001, frame.target.z);
   }, [resetCameraNonce]);
 
   // A cena só é refeita quando algo visível muda, não a cada passo da simulação.

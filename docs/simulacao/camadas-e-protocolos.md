@@ -8,7 +8,7 @@ A base é o modelo de cinco camadas de Rodney Van Meter, *Quantum Networking* (I
 
 | # | Camada | Protocolo | O que entrega para a camada de cima | Mensagens |
 | :---: | :--- | :--- | :--- | :--- |
-| 5 | Aplicação | APP | Chave secreta, qubit teletransportado | Bases usadas, correções |
+| 5 | Aplicação | APP | Chave secreta, qubit teletransportado, bits de uma mensagem, porta entre dois processadores | Bases usadas, correções |
 | 4 | Composição de estados | ESC (troca de entrelaçamento) | Pares mais longos | Resultado da troca e novo parceiro |
 | 3 | Gestão de erros | PC (purificação) | Pares melhores | Paridade medida |
 | 2 | Enlace | AEC (entrelaçamento confirmado) | Pares confirmados entre vizinhos | ACK e NAK |
@@ -95,11 +95,16 @@ Foram 16 pares de enlace para entregar 1 par de ponta a ponta. Dos 16 passos, s�
 | Envelhecimento | F(t) = 0,25 + (F − 0,25) × e^(−t/T), com T de 1.000 passos (memória Longa), 200 (Média) ou 40 (Curta) |
 | Quando purificar | Um par abaixo de 0,95 é purificado antes da troca, uma rodada por nível. No último nível, o alvo é a fidelidade do pedido |
 | Par inútil | Abaixo de 0,50 é descartado |
-| Fidelidade pedida | O aluno escolhe no pedido. Referência do livro (p. 267): 0,90 para chave e 0,98 para as demais aplicações |
+| Fidelidade pedida | O aluno escolhe no pedido. Referência do livro (p. 267): 0,90 para chave e 0,98 para as demais aplicações. O formulário sugere 0,98 para a computação distribuída e 0,90 para as outras |
 | Custo de um enlace | Passos até os dois lados saberem do par, divididos pela chance de o pulso chegar |
 | Chave BB84 | Rejeitada quando a taxa de erro passa de 11% |
 | Teste de Bell (E91) | S = 2√2 × (4F − 1) / 3. A chave só é aceita com S acima de 2 |
 | Medição de um qubit com ruído | Com fidelidade F, `\|0⟩` ou `\|1⟩` sai trocado em 2(1 − F)/3 das vezes |
+| Codificação superdensa | Cada par entregue leva 2 bits. Quem envia manda a sua metade do par pelo caminho, e ela leva 1 passo por célula. Quem recebe lê os 2 bits certos com chance F; senão, lê um dos outros três valores. Um texto usa 8 bits por caractere |
+| Qubit perdido na codificação superdensa | Com `Falhas`, o qubit enviado chega com a chance de um pulso atravessar todos os enlaces do caminho. Se ele se perde, os 2 bits voltam para a fila. O pedido desiste depois de 10 perdas por par da mensagem |
+| Porta remota (computação distribuída) | Cada porta consome 1 par. Os 2 bits de correção viajam nos dois sentidos ao mesmo tempo, e a porta termina quando chegam (seção 4.4 do livro). A fidelidade do resultado é o produto das fidelidades dos pares usados |
+| Espião sobre pares | Um par cujo caminho passa por um enlace com `Espião` vale 0,50 quando é usado, mesmo que a rede registre um valor maior. O teste de Bell dá S perto de 1 e o denuncia |
+| Pedido sem progresso | Um pedido em andamento que passa 1.500 passos sem receber nenhum par termina como `Não atendido` |
 
 São aproximações boas o bastante para comparar redes e entender causas, não para prever o desempenho de equipamentos reais.
 
@@ -125,6 +130,7 @@ Os erros ensinam tanto quanto o funcionamento normal, e o livro descreve quatro 
 | Ver uma camada por vez | Seletor na aba `Registro` do menu esquerdo. O que é da camada fica em azul e o resto em cinza, sem cor nova | Precisa de regra nova |
 | Par entrelaçado | Linha tracejada entre os dois nós, acima do enlace | Precisa de regra nova |
 | Avançar um passo, executar e pausar | Embaixo, ao lado das peças de arrastar | Precisa de regra nova |
+| Texto recebido e portas executadas | Seção `Dados` no painel direito | Cabe na `regras-ui-007` |
 
 Os elementos marcados com "precisa de regra nova" foram implementados como descrito e aguardam aprovação para entrar em `/docs/ui/regras-ui.md`.
 
@@ -139,7 +145,7 @@ Estão em `/src/types/quantum.ts`. Os principais para as camadas:
 | `MemorySlot` | Estado, par, enlace, pedido, qubit e prazos de um slot |
 | `BellPair` | As duas pontas, nível, fidelidade, fase e o passo em que cada ponta fica sabendo do estado atual |
 | `Flight` | O que viaja sobre os enlaces (fóton, pulso ou mensagem), com camada, rota e passos de saída e chegada. Serve só para desenhar |
-| `Timer` | O que vai acontecer em um passo futuro: chegada de pulso, ACK, resultado de purificação, aviso de troca |
+| `Timer` | O que vai acontecer em um passo futuro: chegada de pulso, ACK, resultado de purificação, aviso de troca, chegada do qubit da codificação superdensa, fim de uma porta remota |
 | `SimulationEvent` | Linha do registro, com passo e camada |
 
 ## Leitura complementar

@@ -3,6 +3,7 @@
 import React, { useState } from "react";
 import { CheckCircle2, Scale, Send, XCircle } from "lucide-react";
 import * as actions from "@/lib/actions";
+import { MAX_MESSAGE_LENGTH } from "@/lib/apps/dense";
 import { type CompareRow, compareArchitectures } from "@/lib/compare";
 import {
   APP_ARCHITECTURES,
@@ -12,6 +13,7 @@ import {
   STATUS_LABEL,
   formatNumber,
 } from "@/lib/labels";
+import { COMPUTE_FIDELITY, KEY_FIDELITY } from "@/lib/sim-rules";
 import { otherEnd } from "@/lib/sim-state";
 import type { Architecture, PurifyPolicy, QuantumNode, RequestApp, SimState } from "@/types/quantum";
 import { type Apply, OUTLINE_BUTTON, PRIMARY_BUTTON, Row, Section, SelectRow, optionsOf } from "./ui";
@@ -62,8 +64,9 @@ export default function RequestSection({ sim, node, apply }: RequestSectionProps
   const [app, setApp] = useState<RequestApp>("pairs");
   const [architecture, setArchitecture] = useState<Architecture>("purify-and-swap");
   const [purify, setPurify] = useState<PurifyPolicy>("all");
-  const [minFidelity, setMinFidelity] = useState("0.90");
+  const [minFidelity, setMinFidelity] = useState(KEY_FIDELITY.toFixed(2));
   const [count, setCount] = useState("1");
+  const [message, setMessage] = useState("OI");
   const [comparison, setComparison] = useState<{ rows: CompareRow[]; target: string; pairs: number } | null>(null);
 
   if (others.length === 0) return null;
@@ -76,12 +79,16 @@ export default function RequestSection({ sim, node, apply }: RequestSectionProps
   const usesPurify = chosen === "purify-and-swap" || chosen === "quasi-async";
   const fidelity = Math.max(0.5, Math.min(0.99, Number(minFidelity.replace(",", ".")) || 0.5));
   const quantity = Math.max(1, Math.min(2000, Math.round(Number(count) || 1)));
-  const quantityLabel = chosen === "trusted-relay" ? "Fótons" : app === "teleport" ? "Qubits" : "Pares";
+  const quantityLabel =
+    chosen === "trusted-relay" ? "Fótons" : app === "teleport" ? "Qubits" : app === "compute" ? "Portas" : "Pares";
 
   const changeApp = (next: RequestApp) => {
     setApp(next);
     if (next === "key" && quantity < 100) setCount("400");
     if (next !== "key" && quantity >= 100) setCount("1");
+    // Computação pede pares melhores que as demais aplicações (livro, p. 267).
+    if (next === "compute") setMinFidelity(COMPUTE_FIDELITY.toFixed(2));
+    else if (app === "compute") setMinFidelity(KEY_FIDELITY.toFixed(2));
   };
 
   const changeArchitecture = (next: Architecture) => {
@@ -99,6 +106,7 @@ export default function RequestSection({ sim, node, apply }: RequestSectionProps
         architecture: chosen,
         purify: usesPurify ? purify : "none",
         app,
+        message: app === "dense" ? message.trim() || "OI" : undefined,
       })
     );
   };
@@ -150,18 +158,31 @@ export default function RequestSection({ sim, node, apply }: RequestSectionProps
           />
         </Row>
       )}
-      <Row label={quantityLabel} htmlFor="request-count-input">
-        <input
-          id="request-count-input"
-          type="number"
-          min={1}
-          max={2000}
-          step={1}
-          value={count}
-          onChange={(e) => setCount(e.target.value)}
-          className={NUMBER_CLASS}
-        />
-      </Row>
+      {app === "dense" ? (
+        <Row label="Mensagem" htmlFor="request-message-input">
+          <input
+            id="request-message-input"
+            type="text"
+            maxLength={MAX_MESSAGE_LENGTH}
+            value={message}
+            onChange={(e) => setMessage(e.target.value)}
+            className={`${NUMBER_CLASS} w-32`}
+          />
+        </Row>
+      ) : (
+        <Row label={quantityLabel} htmlFor="request-count-input">
+          <input
+            id="request-count-input"
+            type="number"
+            min={1}
+            max={2000}
+            step={1}
+            value={count}
+            onChange={(e) => setCount(e.target.value)}
+            className={NUMBER_CLASS}
+          />
+        </Row>
+      )}
 
       <div className="grid grid-cols-2 gap-1.5">
         <button type="button" onClick={submit} className={PRIMARY_BUTTON}>

@@ -82,6 +82,8 @@ export const APP_LABEL: Record<RequestApp, string> = {
   pairs: "Pares",
   teleport: "Teletransporte",
   key: "Chave",
+  dense: "Codificação superdensa",
+  compute: "Computação distribuída",
 };
 
 export const MULTIPLEXING_LABEL: Record<Multiplexing, string> = {
@@ -105,6 +107,8 @@ export const APP_ARCHITECTURES: Record<RequestApp, Architecture[]> = {
   pairs: ["purify-and-swap", "encoded-link", "quasi-async"],
   teleport: ["purify-and-swap", "hop-by-hop", "encoded-link", "quasi-async", "memoryless"],
   key: ["purify-and-swap", "trusted-relay", "encoded-link", "quasi-async"],
+  dense: ["purify-and-swap", "encoded-link", "quasi-async"],
+  compute: ["purify-and-swap", "encoded-link", "quasi-async"],
 };
 
 export function formatNumber(value: number | null, digits = 3): string {

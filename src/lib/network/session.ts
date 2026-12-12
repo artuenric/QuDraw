@@ -1,20 +1,25 @@
 import { startBb84 } from "@/lib/apps/bb84";
+import { prepareRegisters, startGate } from "@/lib/apps/compute";
+import { createDense, startDense } from "@/lib/apps/dense";
 import { consumePairForKey } from "@/lib/apps/e91";
 import { startTeleport } from "@/lib/apps/teleport";
 import { buildNesting, findPath } from "@/lib/network/routing";
 import { canSwapAt, startSwap } from "@/lib/protocols/esc";
 import { startEncode, startPurify } from "@/lib/protocols/pc";
-import { startAttempt } from "@/lib/protocols/pe";
+import { releaseAttemptSlots, startAttempt } from "@/lib/protocols/pe";
 import {
   ARRIVAL_PER_CELL,
   ENCODED_BLOCK,
   LINK_FIDELITY,
+  STALL_STEPS,
   TDM_WINDOW,
   WORKING_FIDELITY,
   amplify,
 } from "@/lib/sim-rules";
 import {
   addFlight,
+  emptySlot,
+  ensureDataQubit,
   findReadySlot,
   formatFidelity,
   getNode,
@@ -40,6 +45,7 @@ import type {
   NetworkRequest,
   QuantumLink,
   QuantumNode,
+  RequestApp,
   RequestParams,
   RequestStatus,
   SimState,
@@ -49,7 +55,13 @@ import type {
 const MAX_REJECTIONS = 3;
 const MAX_LOST_PACKETS = 5;
 
-const APP_LABEL = { pairs: "pares", teleport: "teletransporte", key: "chave" } as const;
+const APP_LABEL: Record<RequestApp, string> = {
+  pairs: "pares",
+  teleport: "teletransporte",
+  key: "chave",
+  dense: "bits por codificação superdensa",
+  compute: "portas remotas",
+};
 
 const usesPairs = (r: NetworkRequest) =>
   r.architecture === "purify-and-swap" ||
@@ -75,12 +87,14 @@ export function submitRequest(s: SimState, params: RequestParams): NetworkReques
 
   const path = findPath(s, from.id, to.id, params.architecture);
   const label = `P${s.requests.filter(isTopLevel).length + 1}`;
+  const wanted = Math.max(1, Math.round(params.pairCount));
+  const dense = app === "dense" ? createDense(s, wanted, params.message) : null;
   const request: NetworkRequest = {
     id: nextId(s, "req"),
     label,
     ends: [from.id, to.id],
     minFidelity: Math.max(0.5, Math.min(1, params.minFidelity)),
-    pairCount: Math.max(1, Math.round(params.pairCount)),
+    pairCount: dense ? dense.sent.length / 2 : wanted,
     architecture: params.architecture,
     purify: params.purify,
     app,
@@ -91,6 +105,7 @@ export function submitRequest(s: SimState, params: RequestParams): NetworkReques
     createdAtStep: s.step,
     startedAtStep: null,
     finishedAtStep: path ? null : s.step,
+    lastActivityStep: null,
     delivered: 0,
     rejected: 0,
     spentPairs: 0,
@@ -100,6 +115,8 @@ export function submitRequest(s: SimState, params: RequestParams): NetworkReques
     bb84: [],
     relayHop: null,
     e91: null,
+    dense,
+    compute: app === "compute" ? { started: 0, fidelity: 1 } : null,
     lockedNodes: [],
     keyBits: null,
   };
@@ -149,13 +166,12 @@ export function finishRequest(s: SimState, r: NetworkRequest, status: RequestSta
   for (const pair of s.pairs.filter((p) => p.requestId === r.id && p.phase !== "delivered")) {
     removePair(s, pair.id);
   }
-  for (const attempt of s.attempts.filter((a) => a.requestId === r.id)) {
-    for (const end of [attempt.from, attempt.to]) {
-      const slot = getNode(s, end.nodeId)?.slots[end.slot];
-      if (slot && slot.state === "awaiting-ack") releaseSlot(s, end);
-    }
+  // Da mais nova para a mais antiga: um slot reaproveitado é liberado uma vez só.
+  const mine = s.attempts.filter((a) => a.requestId === r.id).sort((a, b) => b.startedAtStep - a.startedAtStep);
+  for (const attempt of mine) {
+    releaseAttemptSlots(s, attempt);
+    s.attempts = s.attempts.filter((a) => a.id !== attempt.id);
   }
-  s.attempts = s.attempts.filter((a) => a.requestId !== r.id);
 
   for (const child of s.requests.filter((c) => c.parentRequestId === r.id && isActive(c))) {
     child.status = status === "done" ? "done" : "cancelled";
@@ -203,6 +219,7 @@ function admit(s: SimState): void {
     }
     if (r.status === "waiting") {
       r.status = "running";
+      r.lastActivityStep = s.step;
       if (r.startedAtStep === null) r.startedAtStep = s.step;
     }
     for (const link of links) taken.add(link.id);
@@ -221,8 +238,20 @@ export function runControllers(s: SimState): void {
     }
     if (!acted) break;
   }
+  giveUpStalled(s);
   generate(s);
   updateChildren(s);
+}
+
+/** Um pedido que passa muito tempo sem receber nada é encerrado, para a rede não trabalhar à toa. */
+function giveUpStalled(s: SimState): void {
+  for (const r of s.requests) {
+    if (!isTopLevel(r) || r.status !== "running" || !usesPairs(r) || r.e91?.finishing) continue;
+    const since = r.lastActivityStep ?? r.startedAtStep ?? r.createdAtStep;
+    if (s.step - since <= STALL_STEPS) continue;
+    logEvent(s, "rejected", `${r.label}: nenhuma entrega em ${STALL_STEPS} passos`, "APP");
+    finishRequest(s, r, "unmet");
+  }
 }
 
 function progress(s: SimState, r: NetworkRequest): boolean {
@@ -337,7 +366,8 @@ function deliver(s: SimState, r: NetworkRequest, pair: BellPair): void {
   pair.phase = "delivered";
   setPairSlots(s, pair, "delivered");
   r.spentPairs += pair.basePairs;
-  r.lastFidelity = pair.fidelity;
+  r.lastActivityStep = s.step;
+  if (r.app !== "compute") r.lastFidelity = pair.fidelity;
   s.stats.delivered += 1;
   logEvent(s, "accepted", `${r.label}: par ${pairName(s, pair)} entregue, F ${formatFidelity(pair.fidelity)}`, "APP");
 
@@ -346,16 +376,44 @@ function deliver(s: SimState, r: NetworkRequest, pair: BellPair): void {
   } else if (r.app === "teleport") {
     const source = getNode(s, r.ends[0]);
     const side = pair.ends[0].nodeId === r.ends[0] ? 0 : 1;
-    const dataSlot = source ? ensureDataQubit(s, r, source) : -1;
+    const dataSlot = source ? dataSlotFor(s, r, source, pair) : -1;
     if (dataSlot >= 0 && startTeleport(s, r.ends[0], dataSlot, pair.ends[side].slot, r.path)) {
       r.unitsStarted += 1;
     } else {
       removePair(s, pair.id);
       logEvent(s, "rejected", `${r.label}: sem slot livre para o qubit a enviar`, "APP");
     }
+  } else if (r.app === "dense") {
+    if (!startDense(s, r, pair)) removePair(s, pair.id);
+  } else if (r.app === "compute") {
+    if (!startGate(s, r, pair)) removePair(s, pair.id);
   } else {
     r.delivered += 1;
   }
+}
+
+/**
+ * Slot para o qubit a teletransportar. Com a memória cheia de pares do próprio
+ * pedido, o nó descarta o de menor nível para abrir espaço.
+ */
+function dataSlotFor(s: SimState, r: NetworkRequest, source: QuantumNode, keep: BellPair): number {
+  const ready = ensureDataQubit(s, r.id, source);
+  if (ready >= 0) return ready;
+  const spare = s.pairs
+    .filter(
+      (p) =>
+        p.id !== keep.id &&
+        p.requestId === r.id &&
+        (p.phase === "idle" || p.phase === "ready") &&
+        p.ends.some((end) => end.nodeId === source.id)
+    )
+    .sort((a, b) => a.level - b.level || a.fidelity - b.fidelity)[0];
+  if (!spare) return -1;
+  const index = slotAt(spare, source.id);
+  removePair(s, spare.id);
+  source.slots[index] = { ...emptySlot(), state: "ready" };
+  logEvent(s, "info", `${source.name}: descartou um par para guardar o qubit a enviar`, "APP");
+  return ensureDataQubit(s, r.id, source);
 }
 
 function reject(s: SimState, r: NetworkRequest, fidelity: number, what: string): void {
@@ -363,26 +421,6 @@ function reject(s: SimState, r: NetworkRequest, fidelity: number, what: string):
   r.lastFidelity = fidelity;
   logEvent(s, "rejected", `${r.label}: ${what} com F ${formatFidelity(fidelity)}, abaixo do pedido`, "APP");
   if (isDeterministic(s) || r.rejected >= MAX_REJECTIONS) finishRequest(s, r, "unmet");
-}
-
-/** Slot do nó de origem com o qubit que este pedido vai teletransportar. */
-function ensureDataQubit(s: SimState, r: NetworkRequest, source: QuantumNode): number {
-  const existing = source.slots.findIndex(
-    (slot) => slot.qubit?.requestId === r.id && slot.qubit.collapsedBit === null
-  );
-  if (existing >= 0) return existing;
-  const free = findReadySlot(source);
-  if (free < 0) return -1;
-  const slot = source.slots[free];
-  slot.state = "delivered";
-  slot.requestId = r.id;
-  slot.qubit = makeQubit(s, {
-    initialState: "superposition",
-    origin: "data",
-    fromNodeName: source.name,
-    requestId: r.id,
-  });
-  return free;
 }
 
 function slotAt(pair: BellPair, nodeId: string): number {
@@ -395,6 +433,8 @@ function progressPairs(s: SimState, r: NetworkRequest): boolean {
     finishRequest(s, r, "done");
     return true;
   }
+  // Computação distribuída: os processadores guardam o qubit de dados antes de pedir pares.
+  if (r.app === "compute" && !prepareRegisters(s, r)) return false;
 
   const path = r.path;
   const k = path.length - 1;
@@ -430,6 +470,8 @@ function progressPairs(s: SimState, r: NetworkRequest): boolean {
 
     if (isFinal) {
       if (r.app === "teleport" && r.unitsStarted >= r.pairCount) continue;
+      if (r.dense && r.dense.queue.length === 0) continue;
+      if (r.compute && r.compute.started >= r.pairCount) continue;
       if (pair.fidelity >= r.minFidelity) {
         deliver(s, r, pair);
       } else {
@@ -540,7 +582,7 @@ function progressHop(s: SimState, r: NetworkRequest): boolean {
 
   if (!r.unit) {
     const source = getNode(s, path[0]);
-    const slot = source ? ensureDataQubit(s, r, source) : -1;
+    const slot = source ? ensureDataQubit(s, r.id, source) : -1;
     if (slot < 0 || !source) return acted;
     const qubit = source.slots[slot].qubit;
     r.unit = { index: 0, slot, fidelity: 1, busy: false, qubitId: qubit?.id ?? "" };
@@ -579,6 +621,7 @@ function progressHop(s: SimState, r: NetworkRequest): boolean {
   r.spentPairs += pair.basePairs;
   const sent = startTeleport(s, here.id, unit.slot, slotAt(pair, here.id), path);
   if (!sent) return acted;
+  r.lastActivityStep = s.step;
   unit.busy = true;
   s.timers.push({ atStep: sent.arrivesAtStep, type: "hop-arrive", requestId: r.id, slot: sent.remote.slot });
   return true;

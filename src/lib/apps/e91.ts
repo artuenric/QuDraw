@@ -7,6 +7,7 @@ import {
   rand,
   removePair,
   routeDistance,
+  trueFidelity,
 } from "@/lib/sim-state";
 import type { BellPair, E91State, NetworkRequest, SimState } from "@/types/quantum";
 
@@ -80,7 +81,8 @@ export function keyErrorRate(state: E91State): number | null {
 /** Um par entregue à aplicação de chave é medido na hora. */
 export function consumePairForKey(s: SimState, r: NetworkRequest, pair: BellPair): void {
   if (!r.e91) r.e91 = emptyE91();
-  e91Round(r.e91, pair.fidelity, () => rand(s));
+  // Um espião no caminho não aparece na fidelidade que a rede calcula, só no teste de Bell.
+  e91Round(r.e91, trueFidelity(s, r.path, pair.fidelity), () => rand(s));
   removePair(s, pair.id);
   if (r.e91.pairsUsed < r.pairCount || r.e91.finishing) return;
 

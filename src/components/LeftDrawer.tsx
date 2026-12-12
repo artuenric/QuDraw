@@ -14,6 +14,8 @@ import {
   X,
   XCircle,
 } from "lucide-react";
+import ExperimentForm from "@/components/ExperimentForm";
+import { denseErrors } from "@/lib/apps/dense";
 import {
   APP_LABEL,
   ARCHITECTURE_LABEL,
@@ -23,7 +25,8 @@ import {
   STATUS_LABEL,
   formatNumber,
 } from "@/lib/labels";
-import { SCENARIOS } from "@/lib/scenarios";
+import { SCENARIOS, defaultParams } from "@/lib/scenarios";
+import type { ExperimentParams } from "@/lib/scenarios/experiments";
 import { isActive } from "@/lib/sim-state";
 import type { Layer, Multiplexing, SimSettings, SimState } from "@/types/quantum";
 
@@ -32,9 +35,12 @@ interface LeftDrawerProps {
   activeLayer: Layer | null;
   scenarioId: number | null;
   completedScenarios: number[];
+  /** Parâmetros em uso nos cenários configuráveis, por número do cenário. */
+  experimentParams: Record<number, ExperimentParams>;
   importError: string | null;
   onLayerChange: (layer: Layer | null) => void;
   onLoadScenario: (id: number | null) => void;
+  onBuildExperiment: (id: number, params: ExperimentParams, run: boolean) => void;
   onCancelRequest: (requestId: string) => void;
   onSettingsChange: (settings: Partial<SimSettings>) => void;
   onExport: () => void;
@@ -50,16 +56,25 @@ const TABS: { id: Tab; label: string }[] = [
   { id: "network", label: "Rede" },
 ];
 
-const SECTIONS = Array.from(new Set(SCENARIOS.map((scenario) => scenario.section)));
+/** As redes configuráveis vêm primeiro: são o caminho mais curto para ver algo rodando. */
+const SECTIONS = Array.from(
+  new Set(
+    [...SCENARIOS]
+      .sort((a, b) => Number(Boolean(b.experiment)) - Number(Boolean(a.experiment)))
+      .map((scenario) => scenario.section)
+  )
+);
 
 export default function LeftDrawer({
   sim,
   activeLayer,
   scenarioId,
   completedScenarios,
+  experimentParams,
   importError,
   onLayerChange,
   onLoadScenario,
+  onBuildExperiment,
   onCancelRequest,
   onSettingsChange,
   onExport,
@@ -281,6 +296,8 @@ export default function LeftDrawer({
                     </span>
                     {!child && request.app !== "key" && ` · ${request.delivered}/${request.pairCount}`}
                     {request.keyBits !== null && ` · ${request.keyBits} bits`}
+                    {request.dense &&
+                      ` · ${2 * request.delivered}/${request.dense.sent.length} bits · ${denseErrors(request.dense)} erros`}
                     {request.lastFidelity !== null && ` · F ${formatNumber(request.lastFidelity)}`}
                     {!child && ` · ${request.spentPairs} pares`}
                     {` · passos ${request.startedAtStep ?? request.createdAtStep}–${request.finishedAtStep ?? sim.step}`}
@@ -325,6 +342,7 @@ export default function LeftDrawer({
                 {SCENARIOS.filter((scenario) => scenario.section === section).map((scenario) => {
                   const done = completedScenarios.includes(scenario.id);
                   const current = scenarioId === scenario.id;
+                  const params = experimentParams[scenario.id] ?? defaultParams(scenario);
                   return (
                     <li key={scenario.id}>
                       <button
@@ -345,6 +363,14 @@ export default function LeftDrawer({
                         <span className="tabular-nums w-4 shrink-0 text-[11px] font-bold">{scenario.id}</span>
                         <span className="truncate font-medium">{scenario.title}</span>
                       </button>
+                      {current && scenario.experiment && params && (
+                        <ExperimentForm
+                          key={scenario.id}
+                          kind={scenario.experiment}
+                          params={params}
+                          onBuild={(next, run) => onBuildExperiment(scenario.id, next, run)}
+                        />
+                      )}
                     </li>
                   );
                 })}
